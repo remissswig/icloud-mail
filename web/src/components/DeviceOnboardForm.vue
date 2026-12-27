@@ -43,7 +43,7 @@
             v-model="appleLoginId"
             type="email"
             :placeholder="t('accountsSec.form.onboardEmailPlaceholder', {}, 'name@icloud.com 或其他 Apple ID 邮箱')"
-            autocomplete="username"
+            autocomplete="off"
           />
         </el-form-item>
 
@@ -53,7 +53,7 @@
             type="password"
             show-password
             :placeholder="enableAutoLogin ? tt('加密托管用于自动续签保活', 'Encrypted for automatic session renewal') : tt('仅本次登录使用，不保存', 'Used once for sign-in, not stored')"
-            autocomplete="current-password"
+            autocomplete="new-password"
           />
         </el-form-item>
 

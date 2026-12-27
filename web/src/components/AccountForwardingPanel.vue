@@ -212,7 +212,7 @@
           </el-form-item>
         </div>
         <el-form-item :label="tt('IMAP 登录用户名 / 邮箱', 'IMAP Username / Email')" required>
-          <el-input v-model="receiverForm.imapUsername" placeholder="catchall@example.com" autocomplete="username" />
+          <el-input v-model="receiverForm.imapUsername" placeholder="catchall@example.com" autocomplete="off" />
         </el-form-item>
         <el-form-item :label="editingReceiverId ? tt('IMAP 密码（留空保留原密码）', 'IMAP Password (leave blank to keep)') : tt('IMAP 密码', 'IMAP Password')" :required="!editingReceiverId">
           <el-input

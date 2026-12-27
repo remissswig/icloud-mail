@@ -31,7 +31,7 @@
       <el-form-item label="Apple ID" prop="appleId">
         <el-input
           v-model="loginForm.appleId"
-          autocomplete="username"
+          autocomplete="off"
           placeholder="name@icloud.com"
         />
       </el-form-item>
@@ -40,7 +40,7 @@
           v-model="loginForm.password"
           type="password"
           show-password
-          autocomplete="current-password"
+          autocomplete="new-password"
         />
       </el-form-item>
       <el-form-item :label="tt('Apple 服务区域', 'Service Region')" prop="region">

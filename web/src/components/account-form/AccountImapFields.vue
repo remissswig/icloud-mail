@@ -4,7 +4,7 @@
     <el-input
       v-model="form.imapUsername"
       :placeholder="isCustomMailbox ? tt('填写邮箱服务器登录用户名', 'Enter mail server login username') : tt('通常填写完整 iCloud 邮箱', 'Usually your full iCloud email')"
-      autocomplete="username"
+      autocomplete="off"
     />
     <p v-if="!isCustomMailbox" class="field-help">
       {{ tt("若转发到第三方邮箱，请填写第三方 IMAP 登录邮箱（如 mango@example.com）。", "If forwarding to an external mailbox, enter that IMAP login email (e.g. mango@example.com).") }}

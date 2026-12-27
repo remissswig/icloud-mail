@@ -31,7 +31,7 @@
           v-model="ctx.storePassword.value"
           type="password"
           show-password
-          autocomplete="current-password"
+          autocomplete="new-password"
           :placeholder="tt('输入密码以读取报价或变更套餐', 'Enter password to load pricing or change plan')"
         />
       </el-form-item>
