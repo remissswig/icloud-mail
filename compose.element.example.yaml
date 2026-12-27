@@ -1,0 +1,7 @@
+# Optional frontend-only override. Build web/dist, then point to its absolute path.
+# COMPOSE_FILE=compose.yaml:compose.element.example.yaml
+# ICLOUD_API_WEB_DIST=/opt/icloud-mail-ui/releases/RELEASE/dist
+services:
+  icloud-api:
+    volumes:
+      - ${ICLOUD_API_WEB_DIST:?Set ICLOUD_API_WEB_DIST to an absolute built dist directory}:/app/web:ro

@@ -172,7 +172,7 @@ import { useRoute, useRouter } from "vue-router";
 import AppBrand from "../components/AppBrand.vue";
 import CommunityDialog from "../components/common/CommunityDialog.vue";
 import LocaleSwitch from "../components/LocaleSwitch.vue";
-import ThemeControl from "../components/ThemeControl.vue";
+import ThemeControl from "../components/ElementAppearance.vue";
 import RequestAlert from "../components/RequestAlert.vue";
 import { useCommunityDialog } from "../composables/useCommunityDialog.js";
 import { getCommunityConfig, installCommunityDomGuard } from "../config/community.js";
