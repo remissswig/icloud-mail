@@ -99,8 +99,8 @@
         </details>
       </template>
       <el-form v-else-if="step === 'login'" label-position="top" :disabled="blocked" @submit.prevent="login">
-        <el-form-item label="Apple ID"><el-input v-model="appleId" autocomplete="username" /></el-form-item>
-        <el-form-item :label="tt('Apple 账户密码', 'Apple ID Password')"><el-input v-model="password" type="password" show-password autocomplete="current-password" /></el-form-item>
+        <el-form-item label="Apple ID"><el-input v-model="appleId" autocomplete="off" /></el-form-item>
+        <el-form-item :label="tt('Apple 账户密码', 'Apple ID Password')"><el-input v-model="password" type="password" show-password autocomplete="new-password" /></el-form-item>
         <el-form-item :label="tt('账户区域', 'Service Region')">
           <el-select v-model="region">
             <el-option :label="tt('自动识别 / 全球（含中国大陆）', 'Auto-detect / Global (incl. Mainland China)')" value="global" />

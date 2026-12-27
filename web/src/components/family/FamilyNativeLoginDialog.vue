@@ -44,7 +44,7 @@
           v-model="ctx.password.value"
           type="password"
           show-password
-          autocomplete="current-password"
+          autocomplete="new-password"
           :placeholder="t('accountsSec.form.onboardPassPlaceholder')"
         />
       </el-form-item>

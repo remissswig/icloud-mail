@@ -43,7 +43,7 @@
           v-model="passwordModel"
           type="password"
           show-password
-          autocomplete="current-password"
+          autocomplete="new-password"
           :placeholder="tt('请输入 Apple 账户密码', 'Enter Apple Account password')"
         />
       </el-form-item>
