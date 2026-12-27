@@ -1900,6 +1900,32 @@ MANAGER: SidecarManager | None = None
 SAP_WORKER: SAPSignerPool | SAPSignerWorker = DEFAULT_SAP_WORKER
 
 
+def safe_operation_log(path: str, status: int, data: dict) -> dict | None:
+    """Return allowlisted diagnostics without profile IDs, payloads or secrets."""
+    operation = str(path).split("?", 1)[0].rstrip("/").rsplit("/", 1)[-1]
+    if operation not in {"provision-aps", "headers", "code", "snapshot", "nac", "http", "sap-sign"}:
+        return None
+    if status < 200:
+        return None
+    failure = str(data.get("error") or "") if isinstance(data, dict) else ""
+    reason = "ok" if status < 400 else "unclassified_failure"
+    for fragment, code in (
+        ("Mac APS certificate provisioning failed", "aps_registration_failed"),
+        ("Empty", "native_worker_response_timeout"),
+        ("native call failed status=1", "native_operation_failed"),
+        ("native provisioning response plist invalid", "upstream_plist_invalid"),
+        ("timed out", "operation_timeout"),
+        ("proxy", "proxy_operation_failed"),
+        ("pool", "worker_pool_unavailable"),
+    ):
+        if fragment in failure:
+            reason = code
+            break
+    return {"event": "sidecar_operation", "operation": operation,
+            "status": int(status), "reason": reason,
+            "time_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -1958,6 +1984,9 @@ class Handler(BaseHTTPRequestHandler):
         return isinstance(free, int) and free <= HTTP_CONN_LOW_WATERMARK
 
     def _send_json(self, code: int, data: dict):
+        diagnostic = safe_operation_log(self.path, code, data)
+        if diagnostic is not None:
+            print(json.dumps(diagnostic, separators=(",", ":")), flush=True)
         raw = json.dumps(data, separators=(",", ":")).encode("utf-8")
         try:
             self.send_response(code)
