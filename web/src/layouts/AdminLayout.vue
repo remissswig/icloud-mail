@@ -232,7 +232,7 @@ import AdminSidebar from "../components/layout/AdminSidebar.vue";
 import FloatingBackTopButton from "../components/layout/FloatingBackTopButton.vue";
 import PageContextBreadcrumb from "../components/layout/PageContextBreadcrumb.vue";
 import SystemVersionBadge from "../components/security/SystemVersionBadge.vue";
-import ThemeControl from "../components/ThemeControl.vue";
+import ThemeControl from "../components/ElementAppearance.vue";
 import { useRealtimeCockpitStream } from "../composables/cockpit/useRealtimeCockpitStream.js";
 import { useCommunityDialog } from "../composables/useCommunityDialog.js";
 import { provideSystemVersion } from "../composables/useSystemVersion.js";

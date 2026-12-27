@@ -32,24 +32,22 @@ test("density constants and normalization cover scale choices and legacy migrati
   assert.equal(normalizeDensityPreference(null), "auto");
 });
 
-test("resolveEffectiveDensity honors explicit overrides and auto thresholds", () => {
+test("resolveEffectiveDensity preserves manual scales and keeps auto readable across viewports", () => {
   assert.equal(resolveEffectiveDensity("65", 2560, 1440), "65");
   assert.equal(resolveEffectiveDensity("75", 2560, 1440), "75");
   assert.equal(resolveEffectiveDensity("85", 1440, 864), "85");
   assert.equal(resolveEffectiveDensity("100", 1280, 720), "100");
 
-  // 1K & narrow desktop viewports (>= 901px) auto-resolve to 75%
-  assert.equal(resolveEffectiveDensity("auto", 1536, 864), "75");
-  assert.equal(resolveEffectiveDensity("auto", 1680, 1050), "75");
-  assert.equal(resolveEffectiveDensity("auto", 1920, 1080), "75");
-  assert.equal(resolveEffectiveDensity("auto", 1921, 860), "75");
-  assert.equal(resolveEffectiveDensity("auto", 1024, 768), "75");
-  assert.equal(resolveEffectiveDensity("auto", 901, 900), "75");
-
-  // 2K / tall desktop resolves to 85%; mobile/tablet drawer viewports (<= 900px) resolve to 100%
-  assert.equal(resolveEffectiveDensity("auto", 1921, 861), "85");
-  assert.equal(resolveEffectiveDensity("auto", 2048, 982), "85");
-  assert.equal(resolveEffectiveDensity("auto", 2560, 1440), "85");
+  // Standard text size remains stable across laptop, desktop and mobile layouts.
+  assert.equal(resolveEffectiveDensity("auto", 1536, 864), "100");
+  assert.equal(resolveEffectiveDensity("auto", 1680, 1050), "100");
+  assert.equal(resolveEffectiveDensity("auto", 1920, 1080), "100");
+  assert.equal(resolveEffectiveDensity("auto", 1921, 860), "100");
+  assert.equal(resolveEffectiveDensity("auto", 1024, 768), "100");
+  assert.equal(resolveEffectiveDensity("auto", 901, 900), "100");
+  assert.equal(resolveEffectiveDensity("auto", 1921, 861), "100");
+  assert.equal(resolveEffectiveDensity("auto", 2048, 982), "100");
+  assert.equal(resolveEffectiveDensity("auto", 2560, 1440), "100");
   assert.equal(resolveEffectiveDensity("auto", 900, 700), "100");
   assert.equal(resolveEffectiveDensity("auto", 390, 844), "100");
 });
@@ -94,19 +92,19 @@ test("setDensityPreference and resize listener sync document dataset and dispatc
 
   try {
     const initResult = initializeDensityPreference();
-    assert.deepEqual(initResult, { preference: "auto", resolved: "75" });
+    assert.deepEqual(initResult, { preference: "auto", resolved: "100" });
     assert.equal(root.dataset.uiDensity, "auto");
-    assert.equal(root.dataset.uiDensityResolved, "75");
+    assert.equal(root.dataset.uiDensityResolved, "100");
     assert.equal(getDensityPreference(), "auto");
-    assert.equal(getResolvedDensity(), "75");
+    assert.equal(getResolvedDensity(), "100");
 
-    // Crossing both thresholds updates resolved scale after debounce.
+    // Resizing does not shrink the automatic standard scale.
     globalThis.window.innerWidth = 1921;
     globalThis.window.innerHeight = 861;
     for (const fn of listeners.get("resize") || []) fn();
     await new Promise((resolve) => setTimeout(resolve, 160));
     assert.equal(root.dataset.uiDensity, "auto");
-    assert.equal(root.dataset.uiDensityResolved, "85");
+    assert.equal(root.dataset.uiDensityResolved, "100");
 
     // Explicit lock persists and overrides viewport size
     const manual = setDensityPreference("65");

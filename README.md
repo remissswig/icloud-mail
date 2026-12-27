@@ -4,6 +4,9 @@
 
 # iCloud Mail
 
+> 本仓库管理台已改为 Element Plus 风格。构建、前端独立部署与回退方法见 [界面改造说明](docs/ELEMENT-PLUS.md)。
+
+
 **自托管的多账号 Apple 隐藏邮箱管理、自动收验证码与家庭共享平台**
 
 简体中文 · [English](README.en.md) · **v0.3.0-rc.12**

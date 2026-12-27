@@ -46,10 +46,7 @@ export function resolveEffectiveDensity(preference, width, height) {
   if (w < DENSITY_DESKTOP_MIN_WIDTH) {
     return "100";
   }
-  if (w <= DENSITY_COMPACT_MAX_WIDTH || h <= DENSITY_COMPACT_MAX_HEIGHT) {
-    return "75";
-  }
-  return "85";
+  return "100";
 }
 
 export function getDensityPreference() {

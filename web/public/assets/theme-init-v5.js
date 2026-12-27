@@ -1,5 +1,14 @@
 // Apply per-tab appearance before the app stylesheet paints; all resources stay same-origin.
 (function () {
+  document.documentElement.id = "element-admin";
+  document.documentElement.dataset.uiStyle = "element-plus";
+  try {
+    if (localStorage.getItem("icloud-element-admin-v1") !== "1") {
+      localStorage.setItem("icloud-admin-density", "100");
+      localStorage.setItem("icloud-element-admin-v1", "1");
+    }
+    localStorage.setItem("icloud-admin-glass-intensity", "solid");
+  } catch (_) {}
   var preference = "";
   try {
     var sessionPref = sessionStorage.getItem("icloud-admin-theme-session");
@@ -18,10 +27,10 @@
   root.classList.toggle("dark", dark);
   root.dataset.theme = dark ? "dark" : "light";
   root.style.colorScheme = dark ? "dark" : "light";
-  root.style.backgroundColor = dark ? "#161f3b" : "#bdd5f0";
+  root.style.backgroundColor = dark ? "#141414" : "#f5f7fa";
 
   // Apply 3-tier glass intensity preference synchronously before first paint to prevent FOUC.
-  var intensity = "tinted";
+  var intensity = "solid";
   try {
     var storedIntensity = window.localStorage.getItem("icloud-admin-glass-intensity");
     if (storedIntensity === "clear" || storedIntensity === "tinted" || storedIntensity === "solid") {
@@ -44,7 +53,7 @@
   var vw = window.innerWidth || 0;
   var vh = window.innerHeight || 0;
   var resolvedDensity = densityPref === "auto"
-    ? (vw < 901 ? "100" : ((vw <= 1920 || vh <= 860) ? "75" : "85"))
+    ? "100"
     : densityPref;
   root.dataset.uiDensity = densityPref;
   root.dataset.uiDensityResolved = resolvedDensity;
