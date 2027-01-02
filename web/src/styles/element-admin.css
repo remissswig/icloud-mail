@@ -13,8 +13,10 @@ html#element-admin[data-ui-style="element-plus"] {
   --primary-soft: #ecf5ff;
   --on-primary: #fff;
   --success: #67c23a;
+  --success-text: #367d1d;
   --success-soft: #f0f9eb;
   --warning: #e6a23c;
+  --warning-text: #9a6109;
   --warning-soft: #fdf6ec;
   --danger: #f56c6c;
   --danger-soft: #fef0f0;
@@ -116,6 +118,8 @@ html#element-admin[data-ui-style="element-plus"] {
 
 html#element-admin[data-ui-style="element-plus"].dark,
 html#element-admin[data-ui-style="element-plus"][data-theme="dark"] {
+  --success-text: #95d475;
+  --warning-text: #eebe77;
   --app-bg: #141414; --surface: #1d1e1f; --surface-subtle: #262727;
   --text: #e5eaf3; --text-secondary: #cfd3dc; --text-muted: #a3a6ad;
   --border: #363637; --border-strong: #4c4d4f;
@@ -243,6 +247,9 @@ html#element-admin[data-ui-style="element-plus"] .el-button.is-plain { --el-butt
 html#element-admin[data-ui-style="element-plus"] .el-button:is(.is-text,.is-link) { --el-button-bg-color: transparent; --el-button-border-color: transparent; }
 html#element-admin[data-ui-style="element-plus"] .el-button--primary:is(.is-text,.is-link) { --el-button-text-color: var(--primary); }
 html#element-admin[data-ui-style="element-plus"] .el-button--danger:is(.is-text,.is-link) { --el-button-text-color: var(--danger); }
+html#element-admin[data-ui-style="element-plus"] .el-button--success:is(.is-text,.is-link) { --el-button-text-color: var(--success-text); }
+html#element-admin[data-ui-style="element-plus"] .el-button--warning:is(.is-text,.is-link) { --el-button-text-color: var(--warning-text); }
+html#element-admin[data-ui-style="element-plus"] .el-button--info:is(.is-text,.is-link) { --el-button-text-color: var(--text-secondary); }
 html#element-admin[data-ui-style="element-plus"] .el-button.is-circle { border-radius: 50% !important; }
 html#element-admin[data-ui-style="element-plus"] .el-button:is(.is-disabled,:disabled) { opacity: .55; cursor: not-allowed; }
 html#element-admin[data-ui-style="element-plus"] :is(.el-input__wrapper,.el-select__wrapper,.el-textarea__inner,.el-input-number) {

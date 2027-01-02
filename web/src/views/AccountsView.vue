@@ -337,7 +337,7 @@
                     <button type="button" class="accounts-expand-name-btn" :title="row.mailboxType === 'custom' ? `@${row.emailSuffix}` : row.email" :aria-expanded="expandedAccountId === row.id ? 'true' : 'false'" :data-account-expand-row="row.id" @click="toggleInlineExpand(row, $event)"><span class="accounts-expand-chevron" :class="{ 'is-open': expandedAccountId === row.id }" aria-hidden="true">▸</span><strong>{{ row.mailboxType === "custom" ? `@${row.emailSuffix}` : row.email }}</strong></button>
                   </div>
                   <div class="list-identity-subline">
-                    <el-tag v-if="row._treeRole === 'organizer' && row._treeChildCount > 0" size="small" :type="resolveRowFamilySeatTag(row).type" effect="plain" disable-transitions>{{ row._treeCollapsed ? tt("已收起 {n} 子号", "{n} hidden", { n: row._treeChildCount }) : resolveRowFamilySeatTag(row).label }}</el-tag>
+                    <el-tag v-if="row._treeRole === 'organizer' && row._treeChildCount > 0" class="family-seat-tag" size="small" :type="resolveRowFamilySeatTag(row).type" effect="plain" disable-transitions :title="resolveRowFamilySeatTag(row).title">{{ resolveRowFamilySeatTag(row).label }}</el-tag>
                     <el-tag v-else-if="resolveRowFamilySeatTag(row)" size="small" :type="resolveRowFamilySeatTag(row).type" effect="plain" disable-transitions :title="resolveRowFamilySeatTag(row).title">{{ resolveRowFamilySeatTag(row).label }}</el-tag>
                     <el-tag v-if="row._treeStandaloneHint && !resolveRowFamilySeatTag(row)" size="small" type="info" effect="plain" disable-transitions>{{ row._treeStandaloneHint }}</el-tag>
                     <el-tag v-if="row.mailboxType !== 'custom' && row.receiveMode === 'apple_native'" size="small" type="success" effect="plain" disable-transitions>{{ t("accountsSec.badges.nativeMail", {}, "原生邮件") }}</el-tag>
@@ -348,6 +348,13 @@
                     <small>{{ row.name ? tt(`备注：${row.name}`, `Note: ${row.name}`) : t("accountsSec.common.noNote", {}, "未填写备注") }}</small>
                   </div>
                 </div>
+              </template>
+              <template v-else-if="column.key === 'familyMembers'">
+                <div v-if="row.mailboxType !== 'custom' && resolveAccountFamilyStatus(row) === 'organizer'" class="account-family-capacity" :class="{ 'is-full': resolveFamilySeats(row).isFull }" :title="tt('人数包含主号；最多 1 个主号和 5 个子号', 'Includes the organizer: up to one organizer and five members')">
+                  <strong>{{ resolveFamilySeats(row).current }} / 6 {{ tt('人', 'people') }}</strong>
+                  <small>{{ resolveFamilySeats(row).isFull ? tt('含主号 · 已满', 'Includes organizer · Full') : tt('含主号 · 余 {n} 位', 'Includes organizer · {n} left', { n: resolveFamilySeats(row).remaining }) }}</small>
+                </div>
+                <span v-else class="field-help">{{ row.mailboxType === 'custom' ? '—' : resolveAccountFamilyStatus(row) === 'member' ? tt('已入组', 'In Family') : tt('未入组', 'No Family') }}</span>
               </template>
               <template v-else-if="column.key === 'status'">
                 <div class="list-status-cell" :title="rowStatusTooltip(row)">
@@ -639,6 +646,7 @@ const localizedAccountColumns = computed(() => {
   return [
     { key: "selection", title: "", width: 44, minWidth: 44, align: "center", fixed: "left" },
     { key: "account", title: t("accountsSec.list.colAccount", {}, "账号"), sortableKey: "email", width: 320, minWidth: 248, flexGrow: 5 },
+    { key: "familyMembers", title: tt("家庭人数", "Family Size"), width: 146, minWidth: 146, align: "center" },
     { key: "status", title: t("accountsSec.list.colStatus", {}, "状态"), sortableKey: "health_bucket", width: 148, minWidth: 120, flexGrow: 1 },
     { key: "aliasCount", title: t("accountsSec.list.colAliases", {}, "隐私邮箱"), sortableKey: "alias_count", width: 92, minWidth: 84, align: "center" },
     { key: "lastSyncedAt", title: t("accountsSec.list.colLastSync", {}, "最近同步"), sortableKey: "updated_at", width: 102, minWidth: 92 },
@@ -652,8 +660,8 @@ function resolveRowFamilySeatTag(row) {
   if (status === "organizer") {
     const seats = resolveFamilySeats(row);
     return seats.isFull
-      ? { type: "warning", label: tt("家庭 6/6 已满", "Family 6/6 Full"), title: tt("家庭组已满员，点「家庭6/6」可移出成员腾位", "Family full; manage members to free seats") }
-      : { type: "success", label: tt("家庭 {cur}/6 · 余{rem}位", "Family {cur}/6 · {rem} left", { cur: seats.current, rem: seats.remaining }), title: "" };
+      ? { type: "warning", label: tt("家庭 6/6 人 · 已满", "Family 6/6 · Full"), title: tt("包含主号 1 人和子号 5 人；可打开家庭管理查看成员", "One organizer and five members; open Family to view members") }
+      : { type: "success", label: tt("家庭 {cur}/6 人 · 余{rem}位", "Family {cur}/6 · {rem} left", { cur: seats.current, rem: seats.remaining }), title: tt("人数包含主号，家庭最多 6 人", "Includes the organizer; maximum six people") };
   }
   if (status === "member") {
     if (row._treeDepth === 1) return null;
@@ -672,7 +680,7 @@ function resolveRowFamilyQuickAction(row) {
   if (status === "organizer") {
     const seats = resolveFamilySeats(row);
     return seats.isFull
-      ? { mode: "invite", type: "warning", label: tt("家庭6/6", "Family 6/6"), mobileLabel: tt("家庭管理 (6/6)", "Family (6/6)") }
+      ? { mode: "invite", type: "warning", label: tt("家庭 6/6", "Family 6/6"), mobileLabel: tt("家庭管理 (6/6)", "Family (6/6)") }
       : { mode: "invite", type: "success", label: tt("拉人(余{n})", "Invite ({n})", { n: seats.remaining }), mobileLabel: tt("原地拉人 (余{n}位)", "Invite ({n} left)", { n: seats.remaining }) };
   }
   if (status === "member") {
@@ -1459,6 +1467,11 @@ onBeforeUnmount(() => {
 .accounts-row-actions { display: flex; align-items: center; justify-content: flex-end; gap: 2px 8px; flex-wrap: nowrap; width: 100%; }
 .accounts-row-actions :deep(.el-button + .el-button) { margin-left: 0; }
 .accounts-row-actions :deep(.el-button.is-link) { padding: 2px 2px; }
+.family-seat-tag { font-size:12px; font-weight:600; }
+.account-family-capacity { display:flex; flex-direction:column; align-items:center; gap:4px; white-space:nowrap; }
+.account-family-capacity strong { color:var(--text); font-size:15px; font-weight:700; font-variant-numeric:tabular-nums; }
+.account-family-capacity small { color:var(--text-secondary); font-size:12px; }
+.account-family-capacity.is-full small { color:var(--warning-text, #9a6109); font-weight:600; }
 .accounts-row-actions > :deep(.el-button), .accounts-row-actions > :deep(.el-dropdown) { flex-shrink: 0; }
 .accounts-alias-disabled-note { display: inline-block; margin-left: 2px; font-size: 11px; color: var(--text-secondary); white-space: nowrap; }
 .accounts-count-pill { margin-left: auto; display: inline-flex; align-items: center; min-width: 76px; justify-content: center; padding: 4px 10px; border-radius: 999px; border: 1px solid var(--border); background: var(--el-fill-color-light); color: var(--text-secondary); font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; }
