@@ -345,6 +345,15 @@
 
         <!-- Tab 1B: 组织者当前成员列表（原地移出腾位） -->
         <template v-else>
+          <div v-if="bulkRemovalEntries.length" class="fq-remove-summary lg-crystal-subrow" role="status" aria-live="polite">
+            <strong>{{ tt("批量移除：成功 {done} · 失败 {failed} · 跳过 {skipped} · 共 {total} 个", "Removal: {done} succeeded · {failed} failed · {skipped} skipped · {total} total", bulkRemovalSummary) }}</strong>
+            <el-progress :percentage="bulkRemovalSummary.percentage" :status="removingAllMembers ? undefined : bulkRemovalSummary.failed ? 'exception' : 'success'" />
+            <div v-for="entry in bulkRemovalEntries" :key="entry.key" class="fq-remove-result">
+              <span class="fq-email">{{ entry.label }}</span>
+              <el-tag size="small" :type="entry.status === 'done' ? 'success' : entry.status === 'failed' ? 'danger' : 'info'">{{ removalEntryLabel(entry) }}</el-tag>
+              <small v-if="entry.error">{{ entry.error.message || tt('移除失败，可重试', 'Removal failed; retry available') }}<template v-if="entry.error.requestId"> · {{ entry.error.requestId }}</template></small>
+            </div>
+          </div>
           <div v-if="inviteLoading && organizerMembers.length === 0" class="fq-empty-box lg-crystal-subrow" role="status">
             <el-icon class="is-loading"><Loading /></el-icon>
             <span>{{ tt("正在读取家庭成员名单…", "Loading family members…") }}</span>
@@ -373,6 +382,15 @@
                 </div>
               </div>
               <div class="fq-row__badges tabular-nums">
+                <el-button
+                  v-if="mem.isOrganizer"
+                  size="small"
+                  type="danger"
+                  plain
+                  :loading="removingAllMembers"
+                  :disabled="isOperationLocked || isChallengeFrozen || inviteLoading || removableMemberCount === 0"
+                  @click="handleRemoveAllMembers"
+                >{{ tt("移除所有成员", "Remove All Members") }}</el-button>
                 <el-tag
                   v-if="mem.localAliasCount !== null"
                   size="small"
@@ -387,7 +405,7 @@
                   }}
                 </el-tag>
                 <el-popconfirm
-                  v-if="!mem.isOrganizer && !mem.isChild"
+                  v-if="!mem.isOrganizer && !mem.isSelf && !mem.isChild"
                   :title="tt('确认将 {email} 移出该家庭组并腾出空位？', 'Remove {email} from this family?', { email: mem.localEmail || mem.appleId || mem.displayName })"
                   :confirm-button-text="tt('移出', 'Remove')"
                   :cancel-button-text="t('common.cancel', {}, '取消')"
@@ -1031,8 +1049,8 @@
 
 <script setup>
 import { Loading, Refresh, Search } from "@element-plus/icons-vue";
-import { ElMessage } from "element-plus";
-import { computed, ref, watch } from "vue";
+import { ElMessage, ElMessageBox } from "element-plus";
+import { computed, h, ref, watch } from "vue";
 import { useRouter } from "vue-router";
 
 import {
@@ -1063,6 +1081,7 @@ import {
   resolveFamilySeats,
 } from "../../utils/accountFamilyQuickFilter.js";
 import { formatAccountRegionBadge } from "../../utils/accountFamilyTree.js";
+import { buildFamilyRemovalPlan, executeFamilyRemovalPlan } from "../../utils/familyMemberRemoval.js";
 import { successMessage } from "../../utils/feedback.js";
 import { formatNumber as formatNum } from "../../utils/format.js";
 import { resolveFamilyPreconditionSetupTarget } from "../../utils/twoFactorCopy.js";
@@ -1098,6 +1117,8 @@ const candidateHideFull740 = ref(true);
 const candidateOnlyEligible = ref(true);
 const selectedCandidateIds = ref([]);
 const removingMemberKey = ref("");
+const removingAllMembers = ref(false);
+const bulkRemovalEntries = ref([]);
 
 // 入组 & 批量入组状态
 const organizersLoading = ref(false);
@@ -1182,6 +1203,24 @@ const organizerMembers = computed(() => {
     };
   });
 });
+
+const removableMemberCount = computed(() =>
+  buildFamilyRemovalPlan(organizerMembers.value, activeAccount.value || {}).filter((entry) => entry.status === "pending").length,
+);
+const bulkRemovalSummary = computed(() => {
+  const entries = bulkRemovalEntries.value;
+  const done = entries.filter((entry) => entry.status === "done").length;
+  const failed = entries.filter((entry) => entry.status === "failed").length;
+  const skipped = entries.filter((entry) => entry.status === "skipped").length;
+  return { done, failed, skipped, total: entries.length, percentage: entries.length ? Math.round((done + failed + skipped) / entries.length * 100) : 0 };
+});
+
+function removalEntryLabel(entry) {
+  if (entry.skipReason === "child") return tt("儿童成员，需按 Apple 规则转移", "Child: Apple transfer required");
+  if (entry.skipReason === "missing_identity") return tt("缺少可用成员标识，已跳过", "Missing member identity; skipped");
+  const labels = { pending: tt("等待中", "Pending"), running: tt("移除中", "Removing"), done: tt("已移除", "Removed"), failed: tt("失败", "Failed") };
+  return labels[entry.status] || entry.status;
+}
 
 const candidateAliasOptions = computed(() => [
   { value: "zero", label: tt("0 邮箱", "0 Aliases") },
@@ -1522,6 +1561,8 @@ function resetDialogState() {
   candidateOnlyEligible.value = true;
   selectedCandidateIds.value = [];
   removingMemberKey.value = "";
+  removingAllMembers.value = false;
+  bulkRemovalEntries.value = [];
   organizersLoading.value = false;
   allOrganizerRows.value = [];
   organizerSearch.value = "";
@@ -1751,6 +1792,71 @@ function handleVisibleChange(visible) {
 }
 
 // ==================== 组织者移出成员 ====================
+function removeFamilyMember(payload, organizerId) {
+  return removeAccountFamilyMember(organizerId, payload, auth.state.csrfToken);
+}
+
+async function handleRemoveAllMembers() {
+  if (!activeAccount.value?.id || isOperationLocked.value || isChallengeFrozen.value || inviteLoading.value) return;
+  const epoch = dialogEpoch;
+  const organizerId = activeAccount.value.id;
+  actionBusy.value = true;
+  removingAllMembers.value = true;
+  globalError.value = null;
+  try {
+    // Fail closed on refresh errors: never remove members from a stale roster.
+    const fresh = await refreshAccountFamilyStatus(organizerId, auth.state.csrfToken);
+    if (epoch !== dialogEpoch) return;
+    organizerFamilyStatus.value = fresh;
+    if (!fresh?.snapshot?.organizer || fresh.snapshot.stale) {
+      ElMessage.warning(tt("无法确认当前账号是家庭组织者，请刷新家庭状态后重试", "Cannot confirm a current organizer; refresh family status and retry"));
+      return;
+    }
+    const plan = buildFamilyRemovalPlan(fresh.snapshot.members, activeAccount.value);
+    const targets = plan.filter((entry) => entry.status === "pending");
+    if (!targets.length) {
+      bulkRemovalEntries.value = plan;
+      ElMessage.info(tt("当前没有可直接移除的子号", "No removable members"));
+      return;
+    }
+    const skipped = plan.length - targets.length;
+    const message = tt(
+      "确认从主号 {email} 的家庭组移除以下 {n} 个子号？\n主号将保留，子号将失去该家庭的共享存储与订阅权益；不会删除本地账号。\n\n{members}",
+      "Remove these {n} members from {email}'s family?\nThe organizer stays. Members lose shared storage and subscriptions; local accounts are retained.\n\n{members}",
+      { email: activeAccount.value.email, n: targets.length, members: targets.map((entry) => entry.label).join("\n") },
+    ) + (skipped ? tt("\n\n另有 {n} 个儿童或标识不完整的成员将跳过。", "\n\n{n} child or unidentified member(s) will be skipped.", { n: skipped }) : "");
+    await ElMessageBox.confirm(h("div", { style: { whiteSpace: "pre-line", overflowWrap: "anywhere" } }, message), tt("移除所有成员", "Remove All Members"), {
+      type: "warning", confirmButtonText: tt("确认移除 {n} 个子号", "Remove {n} members", { n: targets.length }),
+      cancelButtonText: tt("取消", "Cancel"), confirmButtonClass: "el-button--danger", closeOnClickModal: false,
+    });
+    if (epoch !== dialogEpoch || Number(activeAccount.value?.id) !== Number(organizerId)) return;
+    bulkRemovalEntries.value = plan;
+    await executeFamilyRemovalPlan(bulkRemovalEntries.value, (payload) => removeFamilyMember(payload, organizerId), {
+      isCurrent: () => epoch === dialogEpoch && Number(activeAccount.value?.id) === Number(organizerId),
+      onRemoved: (status) => {
+        if (epoch !== dialogEpoch) return;
+        hasMutated.value = true;
+        organizerFamilyStatus.value = status;
+      },
+    });
+    if (epoch !== dialogEpoch) return;
+    const { done, failed } = bulkRemovalSummary.value;
+    await loadOrganizerWorkspace();
+    if (epoch !== dialogEpoch) return;
+    const firstError = bulkRemovalEntries.value.find((entry) => entry.error)?.error;
+    if (firstError) globalError.value = firstError;
+    if (failed) ElMessage.warning(tt("已移除 {done} 个，失败 {failed} 个；可查看明细并重试剩余成员", "Removed {done}; {failed} failed. Review details and retry remaining members", { done, failed }));
+    else successMessage(tt("已移除全部 {n} 个可移除子号，主号已保留", "Removed all {n} removable members; organizer retained", { n: done }));
+  } catch (err) {
+    if (epoch === dialogEpoch && err !== "cancel" && err !== "close") globalError.value = err;
+  } finally {
+    if (epoch === dialogEpoch) {
+      removingAllMembers.value = false;
+      actionBusy.value = false;
+    }
+  }
+}
+
 async function handleRemoveMember(mem) {
   if (!activeAccount.value?.id || isOperationLocked.value || isChallengeFrozen.value) return;
   const epoch = dialogEpoch;
@@ -1763,7 +1869,7 @@ async function handleRemoveMember(mem) {
     if (mem.memberKey) payload.member_key = mem.memberKey;
     else if (mem.appleId) payload.member_apple_id = mem.appleId;
     if (mem.localAccountId) payload.target_account_id = mem.localAccountId;
-    await removeAccountFamilyMember(activeAccount.value.id, payload, auth.state.csrfToken);
+    await removeFamilyMember(payload, activeAccount.value.id);
     if (epoch !== dialogEpoch) return;
     hasMutated.value = true;
     successMessage(tt("已移出家庭成员并腾出空位", "Member removed; seat freed"));
@@ -2550,6 +2656,9 @@ async function continueQueueFrom(startIdx, expectedEpoch = dialogEpoch) {
 </script>
 
 <style scoped>
+.fq-remove-summary { display:flex; flex-direction:column; gap:10px; padding:12px; min-width:0; }
+.fq-remove-result { display:flex; align-items:center; flex-wrap:wrap; gap:6px 10px; min-width:0; }
+.fq-remove-result small { color:var(--danger); overflow-wrap:anywhere; }
 .tabular-nums { font-variant-numeric: tabular-nums lining-nums; }
 .sr-only {
   position: absolute;
