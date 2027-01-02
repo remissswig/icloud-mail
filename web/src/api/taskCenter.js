@@ -10,6 +10,9 @@ export function getTaskCenter(id, options = {}) {
 export function createOnboardTask(payload, csrfToken) {
   return apiRequest("/task-center/onboard", { method: "POST", body: payload, csrfToken });
 }
+export function saveTaskCenterSettings(payload, csrfToken) {
+  return apiRequest("/task-center/settings", { method: "PUT", body: payload, csrfToken });
+}
 export function importOnboardTasks(payload, csrfToken) {
   return apiRequest("/task-center/onboard/import", { method: "POST", body: payload, csrfToken });
 }

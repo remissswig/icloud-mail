@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -377,10 +378,37 @@ func (s *Server) ProcessBatchJobsOnce(ctx context.Context) error {
 		return err
 	}
 	limit := 1
+	var workers sync.WaitGroup
+	finishErrors := make(chan error, 50)
+	var claimErr error
+	claimed := 0
+	pending := 0
 	for n := 0; n < limit; n++ {
+		release, err := s.executionPool().acquire(ctx)
+		if err != nil {
+			claimErr = err
+			break
+		}
 		items, err := s.store.ClaimBatchJobItems(ctx)
 		if err != nil || len(items) == 0 {
-			return err
+			release()
+			if err == nil && pending > 0 {
+				// A completing item briefly locks its parent job. Wait for a
+				// completion before rechecking SKIP LOCKED instead of leaving
+				// the remaining shard idle until another scheduler wake.
+				select {
+				case e := <-finishErrors:
+					pending--
+					claimErr = errors.Join(claimErr, e)
+					n--
+					continue
+				case <-ctx.Done():
+					claimErr = errors.Join(claimErr, ctx.Err())
+				}
+			} else {
+				claimErr = errors.Join(claimErr, err)
+			}
+			break
 		}
 		item := items[0]
 		job, _, e := s.store.GetBatchJob(ctx, item.JobID)
@@ -388,45 +416,69 @@ func (s *Server) ProcessBatchJobsOnce(ctx context.Context) error {
 			releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 			releaseErr := s.store.ReleaseBatchJobItem(releaseCtx, item)
 			cancel()
-			return errors.Join(e, releaseErr)
+			release()
+			claimErr = errors.Join(e, releaseErr)
+			break
 		}
 		if n == 0 {
 			limit = job.ShardSize
 		}
-		summary, code, message := "", "", ""
-		if job.Status == "cancelled" {
-			continue
-		}
 		if job.Status == "paused" {
-			if e = s.store.ReleaseBatchJobItem(ctx, item); e != nil {
-				return e
+			e = s.store.ReleaseBatchJobItem(ctx, item)
+			release()
+			if e != nil {
+				claimErr = e
+				break
 			}
 			continue
 		}
-		allowed, e := s.batchAuthorized(ctx, job.CreatedByAdminID, job, []store.BatchJobItem{item}, false)
-		if e == nil && !allowed {
-			e = errors.New("operator permission changed")
+		if job.Status == "cancelled" {
+			release()
+			continue
 		}
-		if e == nil {
-			summary, e = s.executeBatchItem(ctx, job, item)
-		}
-		if e != nil {
-			api := classifyAdminAPIAppleError(e)
-			code, message = api.Code, api.Message
-			if !allowed {
-				code, message = "FORBIDDEN", "操作员权限已变更"
+		claimed++
+		pending++
+		workers.Add(1)
+		go func(job store.BatchJob, item store.BatchJobItem, release func()) {
+			defer workers.Done()
+			defer release()
+			defer func() {
+				if recover() != nil {
+					finishCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+					defer cancel()
+					finishErrors <- s.store.FinishBatchJobItem(finishCtx, item, "", "TASK_INTERNAL_ERROR", "任务执行异常，可检查后重跑")
+				}
+			}()
+			summary, code, message := "", "", ""
+			allowed, e := s.batchAuthorized(ctx, job.CreatedByAdminID, job, []store.BatchJobItem{item}, false)
+			if e == nil && !allowed {
+				e = errors.New("operator permission changed")
 			}
-		}
-		finishCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-		err = s.store.FinishBatchJobItem(finishCtx, item, summary, code, message)
-		cancel()
-		if err != nil {
-			return err
-		}
+			if e == nil {
+				summary, e = s.executeBatchItem(ctx, job, item)
+			}
+			if e != nil {
+				api := classifyAdminAPIAppleError(e)
+				code, message = api.Code, api.Message
+				if !allowed {
+					code, message = "FORBIDDEN", "操作员权限已变更"
+				}
+			}
+			finishCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+			defer cancel()
+			finishErrors <- s.store.FinishBatchJobItem(finishCtx, item, summary, code, message)
+		}(job, item, release)
+	}
+	workers.Wait()
+	close(finishErrors)
+	for e := range finishErrors {
+		claimErr = errors.Join(claimErr, e)
 	}
 	// A full shard may leave more runnable items. Coalesce with concurrent submissions.
-	s.notifyBatchJobs()
-	return nil
+	if claimed > 0 {
+		s.notifyBatchJobs()
+	}
+	return claimErr
 }
 func (s *Server) executeBatchItem(ctx context.Context, job store.BatchJob, item store.BatchJobItem) (string, error) {
 	ctx, cancel := context.WithTimeout(netproxy.WithoutManualEgress(ctx), batchItemTimeout(job.Kind))
@@ -535,6 +587,7 @@ func batchItemTimeout(kind string) time.Duration {
 
 // StartBatchJobWorker blocks until cancellation; the caller waits for its return during shutdown.
 func (s *Server) StartBatchJobWorker(ctx context.Context) {
+	s.loadTaskCenterConcurrency(ctx)
 	taskWorkerDone := make(chan struct{})
 	go func() { defer close(taskWorkerDone); s.runTaskCenterWorker(ctx) }()
 	defer func() { <-taskWorkerDone }()

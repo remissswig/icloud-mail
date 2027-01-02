@@ -381,7 +381,6 @@
               </template>
               <template v-else-if="column.key === 'actions'">
                 <div class="accounts-row-actions list-row-actions">
-                  <el-button link type="info" :data-account-expand-btn="row.id" @click="toggleInlineExpand(row, $event)">{{ expandedAccountId === row.id ? tt("收起", "Collapse") : tt("预览", "Preview") }}</el-button>
                   <el-button
                     v-if="resolveRowFamilyQuickAction(row)"
                     link
@@ -391,10 +390,16 @@
                   >
                     {{ resolveRowFamilyQuickAction(row).label }}
                   </el-button>
-                  <el-button v-if="!isRowLocked(row) && !isRowDisabled(row) && row.mailboxType !== 'custom' && row.capabilityFocus" link :type="capabilityActionTarget(row).buttonType" @click="openCapabilityTarget(row)">{{ capabilityActionTarget(row).label }}</el-button>
-                  <el-button v-if="!isRowLocked(row) && !isRowDisabled(row) && row.mailboxType !== 'custom' && (row.healthBucket === 'auth_invalid' || row.healthBucket === 'expiring')" link type="warning" @click="openAccountRepair(row.id)">{{ t("accountsSec.list.repairBtn", {}, "修复连接") }}</el-button>
-                  <el-button v-if="!isRowLocked(row) && !isRowDisabled(row) && row.mailboxType !== 'custom' && (row.healthBucket === 'auth_invalid' || row.healthBucket === 'expiring')" link type="info" @click="openAccountDeviceDoctor(row.id)">{{ t("accountsSec.list.doctorBtn", {}, "设备诊断") }}</el-button>
                   <el-button link type="primary" :icon="Setting" @click="openAccount(row.id, $event)">{{ t("accountsSec.list.manageBtn", {}, "管理") }}</el-button>
+                  <el-dropdown trigger="click" @click.stop>
+                    <el-button link type="primary" :aria-label="`更多操作 ${row.appleLoginId || row.email}`">{{ tt('更多', 'More') }} ▾</el-button>
+                    <template #dropdown><el-dropdown-menu>
+                      <el-dropdown-item :data-account-expand-btn="row.id" @click="toggleInlineExpand(row, $event)">{{ expandedAccountId === row.id ? tt('收起预览', 'Hide Preview') : tt('预览', 'Preview') }}</el-dropdown-item>
+                      <el-dropdown-item v-if="!isRowLocked(row) && !isRowDisabled(row) && row.mailboxType !== 'custom' && row.capabilityFocus" @click="openCapabilityTarget(row)">{{ capabilityActionTarget(row).label }}</el-dropdown-item>
+                      <el-dropdown-item v-if="!isRowLocked(row) && !isRowDisabled(row) && row.mailboxType !== 'custom' && (row.healthBucket === 'auth_invalid' || row.healthBucket === 'expiring')" @click="openAccountRepair(row.id)">{{ t('accountsSec.list.repairBtn', {}, '修复连接') }}</el-dropdown-item>
+                      <el-dropdown-item v-if="!isRowLocked(row) && !isRowDisabled(row) && row.mailboxType !== 'custom' && (row.healthBucket === 'auth_invalid' || row.healthBucket === 'expiring')" @click="openAccountDeviceDoctor(row.id)">{{ t('accountsSec.list.doctorBtn', {}, '设备诊断') }}</el-dropdown-item>
+                    </el-dropdown-menu></template>
+                  </el-dropdown>
                 </div>
               </template>
             </template>
@@ -637,7 +642,7 @@ const localizedAccountColumns = computed(() => {
     { key: "status", title: t("accountsSec.list.colStatus", {}, "状态"), sortableKey: "health_bucket", width: 148, minWidth: 120, flexGrow: 1 },
     { key: "aliasCount", title: t("accountsSec.list.colAliases", {}, "隐私邮箱"), sortableKey: "alias_count", width: 92, minWidth: 84, align: "center" },
     { key: "lastSyncedAt", title: t("accountsSec.list.colLastSync", {}, "最近同步"), sortableKey: "updated_at", width: 102, minWidth: 92 },
-    { key: "actions", title: t("accountsSec.list.colActions", {}, "操作"), width: 212, minWidth: 204, align: "right", fixed: "right" },
+    { key: "actions", title: t("accountsSec.list.colActions", {}, "操作"), width: 260, minWidth: 260, align: "right", fixed: "right" },
   ];
 });
 
@@ -1454,6 +1459,7 @@ onBeforeUnmount(() => {
 .accounts-row-actions { display: flex; align-items: center; justify-content: flex-end; gap: 2px 8px; flex-wrap: nowrap; width: 100%; }
 .accounts-row-actions :deep(.el-button + .el-button) { margin-left: 0; }
 .accounts-row-actions :deep(.el-button.is-link) { padding: 2px 2px; }
+.accounts-row-actions > :deep(.el-button), .accounts-row-actions > :deep(.el-dropdown) { flex-shrink: 0; }
 .accounts-alias-disabled-note { display: inline-block; margin-left: 2px; font-size: 11px; color: var(--text-secondary); white-space: nowrap; }
 .accounts-count-pill { margin-left: auto; display: inline-flex; align-items: center; min-width: 76px; justify-content: center; padding: 4px 10px; border-radius: 999px; border: 1px solid var(--border); background: var(--el-fill-color-light); color: var(--text-secondary); font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .accounts-count-pill.is-loading { border-style: dashed; animation: accounts-pill-pulse 1.5s ease-in-out infinite; }

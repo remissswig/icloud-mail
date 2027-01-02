@@ -228,7 +228,7 @@ func (s *Server) adminListTaskCenter(c *gin.Context) {
 	if !ok {
 		return
 	}
-	writeAdminAPIData(c, 200, gin.H{"items": page, "pagination": pagination, "counts": counts, "checked_at": s.now().UTC(), "history_limit_per_source": 2000})
+	writeAdminAPIData(c, 200, gin.H{"items": page, "pagination": pagination, "counts": counts, "checked_at": s.now().UTC(), "history_limit_per_source": 2000, "execution": s.taskExecutionStatus()})
 }
 func (s *Server) visibleTask(c *gin.Context) (taskCenterItem, bool) {
 	items, err := s.taskCenterItems(c)
@@ -460,6 +460,12 @@ func (s *Server) adminVerifyOnboardTask(c *gin.Context) {
 		writeAdminAPIError(c, 400, "VALIDATION_FAILED", "此任务使用设备码验证，请提交设备码")
 		return
 	}
+	release, err := s.executionPool().acquire(ctx)
+	if err != nil {
+		s.writeAdminAPIInternalError(c, err)
+		return
+	}
+	defer release()
 	if input.Method == "trusted_device" {
 		input.PhoneID = 0
 	}

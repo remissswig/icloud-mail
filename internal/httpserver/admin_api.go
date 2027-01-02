@@ -57,6 +57,7 @@ func (s *Server) registerAdminAPIRoutes(api *gin.RouterGroup) {
 		s.adminTaskObservation(),
 	)
 	protected.GET("/task-center", s.adminListTaskCenter)
+	protected.PUT("/task-center/settings", s.adminSaveTaskCenterSettings)
 	protected.POST("/task-center/onboard", s.adminCreateOnboardTask)
 	protected.POST("/task-center/onboard/import", s.adminImportOnboardTasks)
 	protected.GET("/task-center/:taskID", s.adminGetTaskCenter)

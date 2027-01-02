@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/mail"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -380,13 +381,22 @@ func (s *Server) runTaskCenterWorker(ctx context.Context) {
 	}
 	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
+	var workers sync.WaitGroup
+	defer workers.Wait()
 	for {
 		if ctx.Err() != nil {
 			return
 		}
+		release, err := s.executionPool().acquire(ctx)
+		if err != nil {
+			return
+		}
 		t, err := s.store.ClaimOperationTask(ctx)
 		if err == nil {
-			func() {
+			workers.Add(1)
+			go func(t store.OperationTask, release func()) {
+				defer workers.Done()
+				defer release()
 				defer func() {
 					if recover() != nil {
 						s.failOperationTask(context.WithoutCancel(ctx), t, "TASK_INTERNAL_ERROR", "任务执行异常，请查看请求编号后重跑")
@@ -398,9 +408,10 @@ func (s *Server) runTaskCenterWorker(ctx context.Context) {
 					api := classifyOnboardTaskError(e)
 					s.failOperationTask(context.WithoutCancel(ctx), t, api.Code, api.Message)
 				}
-			}()
+			}(t, release)
 			continue
 		}
+		release()
 		select {
 		case <-ctx.Done():
 			return

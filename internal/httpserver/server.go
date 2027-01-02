@@ -102,6 +102,9 @@ type Server struct {
 	poolRefresh             poolRefreshHealth
 	manualAliasMu           sync.Mutex
 	batchMu                 sync.Mutex
+	taskPoolOnce            sync.Once
+	taskPool                *taskExecutionPool
+	taskSettingsMu          sync.Mutex
 	batchWakeOnce           sync.Once
 	batchWake               chan struct{}
 	manualAliasesRunning    map[int64]bool

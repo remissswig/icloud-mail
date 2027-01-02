@@ -25,15 +25,16 @@ const (
 )
 
 type Config struct {
-	TaskCenterEnabled bool
-	Addr              string
-	DatabaseURL       string
-	WebRoot           string
-	MasterKeyFile     string
-	MasterKeyRing     string
-	MasterKeyRingFile string
-	ActiveKeyID       string
-	StrictSecretPerms bool
+	TaskCenterEnabled     bool
+	TaskCenterConcurrency int
+	Addr                  string
+	DatabaseURL           string
+	WebRoot               string
+	MasterKeyFile         string
+	MasterKeyRing         string
+	MasterKeyRingFile     string
+	ActiveKeyID           string
+	StrictSecretPerms     bool
 	// EnableV2CryptoWrites permits writing the versioned key envelope and is
 	// required before selecting a non-primary active key or rejecting legacy tokens.
 	EnableV2CryptoWrites bool
@@ -294,6 +295,12 @@ func Load() (Config, error) {
 	}
 	if cfg.TaskCenterEnabled, err = envBool("ICLOUD_API_TASK_CENTER_ENABLED", true); err != nil {
 		return cfg, err
+	}
+	if cfg.TaskCenterConcurrency, err = envInt("ICLOUD_API_TASK_CENTER_CONCURRENCY", 5); err != nil {
+		return cfg, err
+	}
+	if cfg.TaskCenterConcurrency < 1 || cfg.TaskCenterConcurrency > 20 {
+		return cfg, fmt.Errorf("ICLOUD_API_TASK_CENTER_CONCURRENCY 应在 1 到 20 之间")
 	}
 	if cfg.MailOnDemandOnly, err = envBool("ICLOUD_API_MAIL_ON_DEMAND_ONLY", true); err != nil {
 		return Config{}, err

@@ -12,6 +12,13 @@
       </template>
     </SectionHeader>
     <RequestAlert v-if="error" :error="error" closable @close="error = null" />
+    <div class="task-execution-settings">
+      <span>账号接入 / 批量处理并发</span>
+      <el-input-number v-model="concurrencyDraft" :min="1" :max="20" :precision="0" :step="1" controls-position="right" :disabled="!canConfigure || savingConcurrency" aria-label="任务并发数" />
+      <el-button v-if="canConfigure" :loading="savingConcurrency" :disabled="concurrencyDraft === execution.concurrency" @click="saveConcurrency">保存并发</el-button>
+      <el-tag>当前执行 {{ execution.active || 0 }} / {{ execution.concurrency || 5 }}</el-tag>
+      <small class="field-help">默认 5；降低后等待正在执行的任务完成，等待人工验证不占并发名额。设备保活与 Webhook 使用各自调度规则。</small>
+    </div>
     <div class="task-metrics">
       <button v-for="metric in metrics" :key="metric.key" class="task-metric" :class="{ selected: status === metric.key }" @click="status = metric.key; applyFilters()">
         <span>{{ metric.label }}</span><strong>{{ counts[metric.key || 'all'] || 0 }}</strong>
@@ -94,15 +101,17 @@
 </template>
 
 <script setup>
-import { ref, onMounted, onBeforeUnmount, nextTick } from "vue";
+import { computed, ref, onMounted, onBeforeUnmount, nextTick } from "vue";
 import { useRouter, useRoute } from "vue-router";
 import { ElMessage } from "element-plus";
 import SectionHeader from "../components/SectionHeader.vue";
 import RequestAlert from "../components/RequestAlert.vue";
 import { useAuth } from "../stores/auth.js";
-import { listTaskCenter, getTaskCenter, retryTaskCenter, verifyOnboardTask } from "../api/taskCenter.js";
+import { listTaskCenter, getTaskCenter, retryTaskCenter, verifyOnboardTask, saveTaskCenterSettings } from "../api/taskCenter.js";
 
 const router = useRouter(), route = useRoute(), auth = useAuth();
+const execution = ref({ concurrency: 5, active: 0 }), concurrencyDraft = ref(5), savingConcurrency = ref(false);
+const canConfigure = computed(() => auth.canGlobal("manage_account") && auth.canGlobal("approve_signin"));
 const items = ref([]), counts = ref({}), loading = ref(false), error = ref(null), checkedAt = ref(null);
 const source = ref(""), status = ref(""), query = ref(""), page = ref(1), pageSize = ref(30), total = ref(0), autoRefresh = ref(true);
 const drawer = ref(false), detail = ref(null), detailError = ref(null), detailLoading = ref(false), detailTab = ref("logs"), followLogs = ref(true), logBox = ref(null), acting = ref(""), code = ref(""), verifying = ref(false);
@@ -119,11 +128,21 @@ async function refresh() {
   try {
     const data = await listTaskCenter({ status: status.value, source: source.value, q: query.value, offset: (page.value - 1) * pageSize.value, limit: pageSize.value }, { signal: controller?.signal });
     if (disposed) return;
+    const unchanged = concurrencyDraft.value === execution.value.concurrency;
+    execution.value = data.execution || { concurrency: 5, active: 0 };
+    if (unchanged && !savingConcurrency.value) concurrencyDraft.value = execution.value.concurrency;
     items.value = data.items || []; counts.value = data.counts || {}; checkedAt.value = data.checked_at; total.value = data.pagination?.total || 0; error.value = null;
   } catch (e) { if (!disposed && e.name !== "AbortError") error.value = e; }
   finally { if (!disposed) loading.value = false; }
 }
 function applyFilters() { page.value = 1; void refresh(); }
+async function saveConcurrency() {
+  if (savingConcurrency.value || !Number.isInteger(concurrencyDraft.value)) return;
+  savingConcurrency.value = true;
+  try { execution.value = await saveTaskCenterSettings({ concurrency: concurrencyDraft.value }, auth.state.csrfToken); concurrencyDraft.value = execution.value.concurrency; ElMessage.success("任务并发已保存并立即生效"); }
+  catch (e) { error.value = e; }
+  finally { savingConcurrency.value = false; }
+}
 async function openTask(task) { selectedID = typeof task === "string" ? task : task.id; detail.value = null; detailError.value = null; drawer.value = true; code.value = ""; await loadDetail(); verifyMethod.value = detail.value?.result?.method || "trusted_device"; phoneID.value = detail.value?.result?.selected_phone_id || detail.value?.result?.trusted_phones?.[0]?.id || 0; }
 function closeTask() { selectedID = ""; code.value = ""; detail.value = null; }
 async function loadDetail() {
@@ -161,6 +180,7 @@ onBeforeUnmount(() => { disposed = true; clearInterval(timer); controller?.abort
 </script>
 
 <style scoped>
+.task-execution-settings { display:flex; align-items:center; gap:12px; flex-wrap:wrap; padding:16px; border:1px solid var(--el-border-color-lighter); border-radius:8px; background:var(--el-bg-color); }.task-execution-settings small { flex-basis:100%; }
 .task-metrics { display:grid; grid-template-columns:repeat(6,minmax(0,1fr)); gap:12px; }
 .task-metric { border:1px solid var(--el-border-color-lighter); border-radius:8px; background:var(--el-bg-color); padding:16px; text-align:left; color:var(--el-text-color-regular); cursor:pointer; }
 .task-metric.selected { border-color:var(--el-color-primary); background:var(--el-color-primary-light-9); }
