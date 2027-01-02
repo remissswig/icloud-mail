@@ -54,7 +54,13 @@ func (s *Server) registerAdminAPIRoutes(api *gin.RouterGroup) {
 		s.adminAPICredentialAuditAfterPublication(),
 		s.adminAPIResourceAuthorizationWithRepository(s.store),
 		s.adminAPICredentialPublicationRoutes(),
+		s.adminTaskObservation(),
 	)
+	protected.GET("/task-center", s.adminListTaskCenter)
+	protected.POST("/task-center/onboard", s.adminCreateOnboardTask)
+	protected.GET("/task-center/:taskID", s.adminGetTaskCenter)
+	protected.POST("/task-center/:taskID/retry", s.adminRetryTaskCenter)
+	protected.POST("/task-center/:taskID/verify", s.adminVerifyOnboardTask)
 	s.registerAdminGrantRoutes(protected)
 	s.registerAdminSystem(protected)
 	s.registerAdminOperators(protected)

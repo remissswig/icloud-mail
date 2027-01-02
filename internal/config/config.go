@@ -25,6 +25,7 @@ const (
 )
 
 type Config struct {
+	TaskCenterEnabled bool
 	Addr              string
 	DatabaseURL       string
 	WebRoot           string
@@ -290,6 +291,9 @@ func Load() (Config, error) {
 	}
 	if cfg.IMAPIdleEnabled, err = envBool("ICLOUD_API_IMAP_IDLE_ENABLED", true); err != nil {
 		return Config{}, err
+	}
+	if cfg.TaskCenterEnabled, err = envBool("ICLOUD_API_TASK_CENTER_ENABLED", true); err != nil {
+		return cfg, err
 	}
 	if cfg.MailOnDemandOnly, err = envBool("ICLOUD_API_MAIL_ON_DEMAND_ONLY", true); err != nil {
 		return Config{}, err

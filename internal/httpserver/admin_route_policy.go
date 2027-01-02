@@ -29,6 +29,10 @@ func adminResourceRoutePolicy(method, route string) adminResourcePolicy {
 		route = route[index+len("/api/v1"):]
 	}
 	read := method == http.MethodGet || method == http.MethodHead
+	if strings.HasPrefix(route, "/task-center") {
+		// The handlers check task ownership and all resource grants again.
+		return adminResourcePolicy{public: true}
+	}
 	if read && (route == "/inbox/messages" || route == "/inbox/suggest") {
 		// These authenticated handlers apply view grants before SQL, including
 		// returning an empty collection for operators with no visible accounts.

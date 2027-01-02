@@ -20,6 +20,12 @@
       </p>
 
       <div class="form-grid">
+        <el-form-item class="form-span" :label="tt('整行账号一键接入（主号 / 子号通用）', 'Quick account import (primary or member)')">
+          <el-input v-model="accountRecord" type="password" show-password autocomplete="new-password" :placeholder="tt('账户----密码----url接码地址', 'account----password----code URL')" @keyup.enter.prevent="parseAndSubmit">
+            <template #append><el-button :disabled="!accountRecord || submitting" @click="parseAndSubmit">{{ tt('解析并登录', 'Parse & Sign In') }}</el-button></template>
+          </el-input>
+          <p class="field-help">{{ tt('粘贴一整行后点击解析并登录。任务将在后台完成设备接入、自动接码和登录；进度与日志在任务中心查看，离开页面不会中断。', 'Paste a record to queue background sign-in. Follow progress and logs in Task Center, even after leaving this page.') }}</p>
+        </el-form-item>
         <el-form-item class="form-span" :label="t('accountsSec.form.onboardRoleLabel', {}, '账号角色')">
           <el-segmented
             v-model="accountRole"
@@ -64,6 +70,11 @@
             show-word-limit
             :placeholder="t('accountsSec.form.namePlaceholder', {}, '可选，例如：美区主号-01')"
           />
+        </el-form-item>
+
+        <el-form-item class="form-span" :label="tt('自动接码地址（可选）', 'Verification code URL (optional)')">
+          <el-input v-model="codeURL" type="password" show-password autocomplete="new-password" placeholder="https://…" />
+          <p class="field-help">{{ tt('首次验证时从此地址自动读取验证码；未填写或接码超时时，可在任务中心手动继续。地址仅加密保存在临时任务中，24 小时后清理。', 'Fetch the first verification code automatically; manual verification remains available in Task Center. The temporary encrypted URL expires after 24 hours.') }}</p>
         </el-form-item>
 
         <div class="form-span switch-field switch-field--compact lg-crystal-subrow">
@@ -212,7 +223,7 @@
       <div class="form-actions">
         <el-button :disabled="submitting" @click="$emit('cancel')">{{ tt("取消", "Cancel") }}</el-button>
         <el-button type="primary" native-type="submit" :loading="submitting">
-          {{ t("accountsSec.form.onboardSubmit", {}, "一键接入并登录") }}
+          {{ tt("提交登录任务", "Queue Sign-In Task") }}
         </el-button>
       </div>
     </el-form>
@@ -339,6 +350,8 @@ import {
 } from "./devices/deviceOnboardHelpers.js";
 import * as i18nMod from "../i18n/index.js";
 import { normalizeNativeAuthError, resolveTwoFactorOwnerBanner } from "../utils/twoFactorCopy.js";
+import { parseAccountRecord } from "../utils/accountRecord.js";
+import { createOnboardTask } from "../api/taskCenter.js";
 import {
   generateAccountDeviceCode,
   getAccountCircleLoginStatus,
@@ -380,6 +393,8 @@ const userTouchedDeviceName = ref(false);
 const accountRole = ref(props.initialRole === "member" ? "member" : "primary");
 const appleLoginId = ref("");
 const password = ref("");
+const accountRecord = ref("");
+const codeURL = ref("");
 const name = ref("");
 const deviceName = ref("");
 const region = ref("global");
@@ -564,6 +579,8 @@ onBeforeUnmount(() => {
   unmounted = true;
   stopCirclePoll();
   password.value = "";
+  accountRecord.value = "";
+  codeURL.value = "";
   verifyCode.value = "";
   pairingCode.value = "";
 });
@@ -602,6 +619,18 @@ function syncVerificationMeta(nextVerification) {
   selectedPhoneId.value = nextVerification?.selected_phone_id || nextVerification?.selectedPhoneId || trustedPhones.value[0]?.id || 0;
 }
 
+async function parseAndSubmit() {
+  if (submitting.value) return;
+  try {
+    const parsed = parseAccountRecord(accountRecord.value);
+    appleLoginId.value = parsed.appleLoginId;
+    password.value = parsed.password;
+    codeURL.value = parsed.codeURL;
+    accountRecord.value = "";
+    await startOnboard();
+  } catch (e) { error.value = e; }
+}
+
 async function startOnboard() {
   if (unmounted || submitting.value) return;
   error.value = null;
@@ -629,26 +658,18 @@ async function startOnboard() {
       region: region.value,
       enable_auto_login: enableAutoLogin.value,
       account_role: accountRole.value,
+      code_url: codeURL.value.trim(),
     };
     if (proxyEnabled.value) {
       payload.proxy = { enabled: true, endpoint: proxyEndpoint.value.trim(), upstream: proxyUpstream.value.trim() };
     }
-    const res = await onboardAppleDeviceAccount(payload, props.csrfToken);
+    const res = await createOnboardTask(payload, props.csrfToken);
     if (unmounted) return;
     password.value = "";
-    createdAccount.value = res.account;
-    steps.value = res.steps || [];
-    if ((res.status === "two_factor_required" || res.status === "verification_required") && res.challengeId) {
-      challengeId.value = res.challengeId;
-      verification.value = res.verification;
-      syncVerificationMeta(res.verification);
-      stage.value = "verify";
-    } else {
-      mailboxBootstrapWarning.value = extractOnboardMailboxWarning(res);
-      stage.value = "done";
-      ElMessage.success(t("accountsSec.form.onboardDoneToast", {}, "Apple 账号接入成功"));
-      emit("completed", res.account);
-    }
+    codeURL.value = "";
+    if (!res?.task_id) throw new Error(tt("未收到任务编号，请先到任务中心核对，避免重复提交", "No task ID returned; check Task Center before submitting again"));
+    ElMessage.success(tt("登录任务已提交，后台继续执行", "Sign-in queued; processing continues in the background"));
+    await router.push({ name: "task-center", query: { task: res.task_id } });
   } catch (e) {
     if (unmounted) return;
     error.value = normalizeNativeAuthError(e, {

@@ -4,6 +4,7 @@ const sectionBasePaths = [
   ["approvals", "/approvals"],
   ["approvals", "/challenges"],
   ["tasks", "/tasks"],
+  ["task-center", "/task-center"],
   ["accounts", "/accounts"],
   ["devices", "/devices"],
   ["devices", "/trusted-devices"],

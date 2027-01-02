@@ -134,6 +134,9 @@ func (s *Store) migratePostgresOnConn(ctx context.Context, conn *sql.Conn) error
 	if err := s.migrateSchemaRevisions(ctx, tx); err != nil {
 		return err
 	}
+	if err := s.migrateTaskCenter(ctx, tx); err != nil {
+		return fmt.Errorf("migrate task center: %w", err)
+	}
 	if err := s.migrateAppleAppPasswords(ctx, tx); err != nil {
 		return fmt.Errorf("migrate apple app passwords: %w", err)
 	}

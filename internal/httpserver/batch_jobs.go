@@ -535,6 +535,9 @@ func batchItemTimeout(kind string) time.Duration {
 
 // StartBatchJobWorker blocks until cancellation; the caller waits for its return during shutdown.
 func (s *Server) StartBatchJobWorker(ctx context.Context) {
+	taskWorkerDone := make(chan struct{})
+	go func() { defer close(taskWorkerDone); s.runTaskCenterWorker(ctx) }()
+	defer func() { <-taskWorkerDone }()
 	ctx = netproxy.WithoutManualEgress(ctx)
 	stopSelfHeal := s.startSelfHealWorker(ctx)
 	defer stopSelfHeal()

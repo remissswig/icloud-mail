@@ -50,6 +50,12 @@ export const routes = [
         },
       },
       {
+        path: "task-center",
+        name: "task-center",
+        component: () => import("../views/UnifiedTaskCenterView.vue"),
+        meta: { title: "任务中心", titleEn: "Task Center", subtitle: "执行进度、日志、明细与失败重跑", subtitleEn: "Progress, logs, results, and retries" },
+      },
+      {
         path: "tasks",
         name: "tasks",
         component: () => import("../views/TasksCenterView.vue"),

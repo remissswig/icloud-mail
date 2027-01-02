@@ -24,6 +24,7 @@ services:
       - "127.0.0.1:${ICLOUD_API_IMAPS_PORT:-1993}:1993"
     environment: &icloud-api-environment
       GIN_MODE: release
+      ICLOUD_API_TASK_CENTER_ENABLED: ${ICLOUD_API_TASK_CENTER_ENABLED:-true}
       ICLOUD_API_ADDR: 0.0.0.0:8080
       ICLOUD_API_DATABASE_CONFIG_DIR: /run/icloud-api-database
       ICLOUD_API_INSTALLATION_STATE_DIR: /run/icloud-api-installation

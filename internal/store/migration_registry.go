@@ -12,7 +12,7 @@ import (
 
 const (
 	schemaRuntimeGuardSlug       = "schema_runtime_guard_v1"
-	currentSchemaContentRevision = "rc21-2026-12-30-v1"
+	currentSchemaContentRevision = "rc21-2026-12-30-v1-element-tasks-20270102"
 )
 
 type schemaRevision struct {

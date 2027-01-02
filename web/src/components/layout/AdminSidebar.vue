@@ -171,6 +171,7 @@ const GROUP_LABELS = {
 const DEFAULT_SIDEBAR_ITEMS = [
   { to: { name: "cockpit" }, label: "总览", labelEn: "Overview", icon: Odometer, section: "cockpit", group: "operations" },
   { to: { name: "approvals" }, label: "待办验证", labelEn: "Verifications", icon: Bell, section: "approvals", group: "operations" },
+  { to: { name: "task-center" }, label: "任务中心", labelEn: "Task Center", icon: Operation, section: "task-center", group: "operations" },
   { to: { name: "tasks" }, label: "批量任务", labelEn: "Batch Tasks", icon: Operation, section: "tasks", group: "operations" },
   { to: { name: "accounts" }, label: "账号列表", labelEn: "Accounts", icon: User, section: "accounts", group: "assets" },
   { to: { name: "devices" }, label: "受信任设备", labelEn: "Trusted Devices", icon: Monitor, section: "devices", group: "assets" },

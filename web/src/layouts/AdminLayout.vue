@@ -297,6 +297,7 @@ function syncTopbarStickyOffset() {
 const menuItems = [
   { to: { name: "cockpit" }, label: "总览", labelEn: "Overview", icon: Odometer, section: "cockpit", group: "operations", permissions: ["view"] },
   { to: { name: "approvals" }, label: "待办验证", labelEn: "Verifications", icon: Bell, section: "approvals", group: "operations", permissions: ["view"] },
+  { to: { name: "task-center" }, label: "任务中心", labelEn: "Task Center", icon: Operation, section: "task-center", group: "operations", permissions: ["view"] },
   { to: { name: "tasks" }, label: "批量任务", labelEn: "Batch Tasks", icon: Operation, section: "tasks", group: "operations", permissions: ["view"] },
   { to: { name: "accounts" }, label: "账号列表", labelEn: "Accounts", icon: User, section: "accounts", group: "assets", permissions: ["view"] },
   { to: { name: "devices" }, label: "受信任设备", labelEn: "Trusted Devices", icon: Monitor, section: "devices", group: "assets", permissions: ["view", "approve_signin"] },
