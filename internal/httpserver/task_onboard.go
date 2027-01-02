@@ -37,13 +37,14 @@ type taskOnboardInput struct {
 func parseOnboardRecord(record string) (login, password, codeURL string, err error) {
 	parts := strings.SplitN(strings.TrimSpace(record), "----", 3)
 	if len(parts) != 3 {
-		return "", "", "", errors.New("请输入 账户----密码----HTTPS接码地址")
+		return "", "", "", errors.New("请输入 账户----密码----HTTP或HTTPS接码地址")
 	}
 	login, password, codeURL = strings.TrimSpace(parts[0]), parts[1], strings.TrimSpace(parts[2])
 	codeURL = strings.ReplaceAll(codeURL, `https\://`, "https://")
+	codeURL = strings.ReplaceAll(codeURL, `http\://`, "http://")
 	address, e := mail.ParseAddress(login)
-	if e != nil || address.Address != login || password == "" || len(password) > 1024 || strings.ContainsAny(password, "\x00\r\n") || autologincode.ValidateURL(codeURL) != nil {
-		return "", "", "", errors.New("账号、密码或接码地址格式无效；接码地址须为公网 HTTPS URL")
+	if e != nil || address.Address != login || password == "" || len(password) > 1024 || strings.ContainsAny(password, "\x00\r\n") || autologincode.ValidatePublicURL(codeURL) != nil {
+		return "", "", "", errors.New("账号、密码或接码地址格式无效；接码地址须为公网 HTTP 或 HTTPS URL")
 	}
 	return login, password, codeURL, nil
 }
@@ -76,8 +77,8 @@ func (s *Server) adminCreateOnboardTask(c *gin.Context) {
 		writeAdminAPIError(c, 400, "VALIDATION_FAILED", "请填写有效的 Apple 账号和密码")
 		return
 	}
-	if input.CodeURL != "" && autologincode.ValidateURL(input.CodeURL) != nil {
-		writeAdminAPIError(c, 400, "VALIDATION_FAILED", "接码地址须为公网 HTTPS URL")
+	if input.CodeURL != "" && autologincode.ValidatePublicURL(input.CodeURL) != nil {
+		writeAdminAPIError(c, 400, "VALIDATION_FAILED", "接码地址须为公网 HTTP 或 HTTPS URL")
 		return
 	}
 	if input.AccountRole != "primary" && input.AccountRole != "member" {
@@ -246,7 +247,7 @@ func (s *Server) runOnboardTask(ctx context.Context, t *store.OperationTask) err
 	}
 	{
 		fetchCtx := autologincode.WithProxy(ctx, netproxy.DefaultEgress())
-		baseline, baselineErr := client.Fetch(fetchCtx, input.CodeURL)
+		baseline, baselineErr := client.FetchPublic(fetchCtx, input.CodeURL)
 		if errors.Is(baselineErr, autologincode.ErrInvalidURL) {
 			return baselineErr
 		}
@@ -276,7 +277,7 @@ func (s *Server) runOnboardTask(ctx context.Context, t *store.OperationTask) err
 		seen := map[string]bool{}
 		attempts := 0
 		for {
-			code, fetchErr := client.Fetch(fetchCtx, input.CodeURL)
+			code, fetchErr := client.FetchPublic(fetchCtx, input.CodeURL)
 			if fetchErr == nil && !seen[code.Fingerprint] && taskCodeFresh(code, baseline, baselineKnown, sentAt, s.now()) {
 				seen[code.Fingerprint] = true
 				attempts++

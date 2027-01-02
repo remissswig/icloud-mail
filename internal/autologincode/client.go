@@ -56,6 +56,7 @@ type Client struct {
 
 type proxyContextKey struct{}
 type allowInsecureHTTPKey struct{}
+type publicOnlyContextKey struct{}
 
 // WithProxy routes a code-provider fetch through the account's proxy chain.
 func WithProxy(ctx context.Context, config netproxy.Config) context.Context {
@@ -79,6 +80,9 @@ func allowInsecureHTTPByEnv() bool {
 
 func allowInsecureHTTP(ctx context.Context) bool {
 	if ctx != nil {
+		if publicOnly, _ := ctx.Value(publicOnlyContextKey{}).(bool); publicOnly {
+			return false
+		}
 		if allowed, ok := ctx.Value(allowInsecureHTTPKey{}).(bool); ok && allowed {
 			return true
 		}
@@ -221,6 +225,16 @@ func ValidateURL(raw string) error {
 }
 
 func validateURL(raw string, allowHTTP bool) error {
+	return validateURLPolicy(raw, allowHTTP, allowHTTP)
+}
+
+// ValidatePublicURL accepts HTTP and HTTPS providers while always rejecting
+// loopback, private addresses and local hostnames, including in development.
+func ValidatePublicURL(raw string) error {
+	return validateURLPolicy(raw, true, false)
+}
+
+func validateURLPolicy(raw string, allowHTTP, allowLoopback bool) error {
 	u, err := url.Parse(raw)
 	if err != nil || u == nil || u.Opaque != "" || u.User != nil || u.Fragment != "" || u.Host == "" || strings.TrimSpace(raw) != raw {
 		return ErrInvalidURL
@@ -247,7 +261,7 @@ func validateURL(raw string, allowHTTP bool) error {
 	if ip, err := netip.ParseAddr(host); err == nil {
 		ip = ip.Unmap()
 		if !isPublicIP(ip) {
-			if !(allowHTTP && ip.IsLoopback()) {
+			if !(allowLoopback && ip.IsLoopback()) {
 				return ErrInvalidURL
 			}
 		}
@@ -257,7 +271,7 @@ func validateURL(raw string, allowHTTP bool) error {
 		return ErrInvalidURL
 	}
 	trimmedHost := strings.TrimSuffix(host, ".")
-	if !allowHTTP && (isLoopbackOrLocalHost(trimmedHost) || !strings.Contains(trimmedHost, ".")) {
+	if !allowLoopback && (isLoopbackOrLocalHost(trimmedHost) || !strings.Contains(trimmedHost, ".")) {
 		return ErrInvalidURL
 	}
 	for _, label := range strings.Split(trimmedHost, ".") {
@@ -361,9 +375,25 @@ func dialThroughProxy(ctx context.Context, network, address string, proxy netpro
 }
 
 func (c *Client) Fetch(ctx context.Context, rawURL string) (Result, error) {
-	allowHTTP := allowInsecureHTTP(ctx)
-	if err := validateURL(rawURL, allowHTTP); err != nil {
-		return Result{}, err
+	return c.fetch(ctx, rawURL, false)
+}
+
+// FetchPublic supports HTTP and HTTPS account-onboarding code providers without
+// enabling the separate insecure-development loopback exception.
+func (c *Client) FetchPublic(ctx context.Context, rawURL string) (Result, error) {
+	return c.fetch(ctx, rawURL, true)
+}
+
+func (c *Client) fetch(ctx context.Context, rawURL string, publicOnly bool) (Result, error) {
+	var validationErr error
+	if publicOnly {
+		ctx = context.WithValue(ctx, publicOnlyContextKey{}, true)
+		validationErr = ValidatePublicURL(rawURL)
+	} else {
+		validationErr = validateURL(rawURL, allowInsecureHTTP(ctx))
+	}
+	if validationErr != nil {
+		return Result{}, validationErr
 	}
 	if c == nil || c.httpClient == nil {
 		return Result{}, ErrUnavailable

@@ -73,7 +73,7 @@
         </el-form-item>
 
         <el-form-item class="form-span" :label="tt('自动接码地址（可选）', 'Verification code URL (optional)')">
-          <el-input v-model="codeURL" type="password" show-password autocomplete="new-password" placeholder="https://…" />
+          <el-input v-model="codeURL" type="password" show-password autocomplete="new-password" placeholder="http://… 或 https://…" />
           <p class="field-help">{{ tt('首次验证时从此地址自动读取验证码；未填写或接码超时时，可在任务中心手动继续。地址仅加密保存在临时任务中，24 小时后清理。', 'Fetch the first verification code automatically; manual verification remains available in Task Center. The temporary encrypted URL expires after 24 hours.') }}</p>
         </el-form-item>
 

@@ -15,6 +15,14 @@ func TestTaskOnboardRecordParser(t *testing.T) {
 	if err != nil || login != "a@example.com" || password != " p a s s " || url != "https://codes.example.com/get?id=1----2" {
 		t.Fatalf("valid record rejected: %v", err)
 	}
+	for _, scheme := range []string{"http", "https"} {
+		for _, separator := range []string{"://", `\://`} {
+			_, _, got, err := parseOnboardRecord("a@example.com----password----" + scheme + separator + "codes.example.com/get")
+			if err != nil || got != scheme+"://codes.example.com/get" {
+				t.Fatalf("%s record rejected: %v", scheme, err)
+			}
+		}
+	}
 	for _, value := range []string{"a@example.com----secret", "a@example.com--------https://codes.example.com", "a@example.com----secret----javascript:123456", "a@example.com----secret----https://user:pass@codes.example.com", "a@example.com----secret\n----https://codes.example.com"} {
 		_, _, _, err := parseOnboardRecord(value)
 		if err == nil || strings.Contains(err.Error(), "secret") {
