@@ -15,6 +15,7 @@
           <el-button :icon="Refresh" circle :loading="loading" :aria-label="t('accountsSec.list.refreshAria', {}, '刷新账号列表')" @click="loadAccounts({ bypassCache: true, refreshHealth: true })" />
         </el-tooltip>
         <el-button v-if="canBatchCreate" plain :icon="Upload" @click="openBatchCreateDialog">{{ t("accountsSec.list.batchImportBtn", {}, "批量导入") }}</el-button>
+		<el-button v-if="canTxtImport" plain :icon="Upload" @click="txtImportVisible = true">TXT 导入（设备码）</el-button>
         <el-button plain :icon="Operation" @click="openAccountBatchCenter">{{ t("accountsSec.list.batchBtn", {}, "批量任务") }}</el-button>
         <el-button plain :icon="Plus" @click="openNewMemberAccount">{{ t("accountsSec.list.addMemberBtn", {}, "添加子号") }}</el-button>
         <el-button type="primary" :icon="Plus" @click="openNewAccount">{{ t("accountsSec.list.addPrimaryBtn", {}, "添加主号") }}</el-button>
@@ -499,6 +500,7 @@
       :default-role="batchCreateDefaultRole"
       @completed="handleBatchMutationCompleted"
     />
+	<AccountTxtImportDialog v-model="txtImportVisible" @completed="handleBatchMutationCompleted" />
 
     <AccountBatchDeleteDialog
       v-model="batchDeleteVisible"
@@ -527,6 +529,7 @@ import { getAccountPage, getAllAccounts } from "../api/admin.js";
 import { invalidateApiCache, onSwrRevalidate } from "../api/client.js";
 import { getAccountHealthSummary } from "../api/admin/accountHealth.js";
 import AccountBatchCreateDialog from "../components/accounts/AccountBatchCreateDialog.vue";
+import AccountTxtImportDialog from "../components/accounts/AccountTxtImportDialog.vue";
 import AccountBatchDeleteDialog from "../components/accounts/AccountBatchDeleteDialog.vue";
 import AccountCapabilityFilterBanner from "../components/accounts/AccountCapabilityFilterBanner.vue";
 import AccountFamilyQuickDialog from "../components/accounts/AccountFamilyQuickDialog.vue";
@@ -580,6 +583,8 @@ const route = useRoute();
 const router = useRouter();
 const auth = useAuth();
 const canBatchCreate = computed(() => auth.canGlobal("manage_account"));
+const canTxtImport = computed(() => auth.canGlobal("manage_account") && auth.canGlobal("approve_signin"));
+const txtImportVisible = ref(false);
 const canBatchDelete = computed(() => auth.canAnyAccount("manage_account"));
 const canBatchFamilyJoin = computed(() => auth.canAnyAccount("manage_account"));
 

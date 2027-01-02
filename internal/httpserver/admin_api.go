@@ -58,6 +58,7 @@ func (s *Server) registerAdminAPIRoutes(api *gin.RouterGroup) {
 	)
 	protected.GET("/task-center", s.adminListTaskCenter)
 	protected.POST("/task-center/onboard", s.adminCreateOnboardTask)
+	protected.POST("/task-center/onboard/import", s.adminImportOnboardTasks)
 	protected.GET("/task-center/:taskID", s.adminGetTaskCenter)
 	protected.POST("/task-center/:taskID/retry", s.adminRetryTaskCenter)
 	protected.POST("/task-center/:taskID/verify", s.adminVerifyOnboardTask)

@@ -25,6 +25,7 @@ type taskOnboardInput struct {
 	AppleLoginID    string              `json:"apple_login_id"`
 	Password        string              `json:"password"`
 	CodeURL         string              `json:"code_url"`
+	CodeMethod      string              `json:"code_method,omitempty"`
 	AccountRole     string              `json:"account_role"`
 	Name            string              `json:"name"`
 	DeviceName      string              `json:"device_name"`
@@ -43,7 +44,7 @@ func parseOnboardRecord(record string) (login, password, codeURL string, err err
 	codeURL = strings.ReplaceAll(codeURL, `https\://`, "https://")
 	codeURL = strings.ReplaceAll(codeURL, `http\://`, "http://")
 	address, e := mail.ParseAddress(login)
-	if e != nil || address.Address != login || password == "" || len(password) > 1024 || strings.ContainsAny(password, "\x00\r\n") || autologincode.ValidatePublicURL(codeURL) != nil {
+	if e != nil || address.Address != login || len(login) > 320 || password == "" || len(password) > 1024 || len(codeURL) > 4096 || strings.ContainsAny(password, "\x00\r\n") || autologincode.ValidatePublicURL(codeURL) != nil {
 		return "", "", "", errors.New("账号、密码或接码地址格式无效；接码地址须为公网 HTTP 或 HTTPS URL")
 	}
 	return login, password, codeURL, nil
@@ -83,6 +84,10 @@ func (s *Server) adminCreateOnboardTask(c *gin.Context) {
 	}
 	if input.AccountRole != "primary" && input.AccountRole != "member" {
 		writeAdminAPIError(c, 400, "VALIDATION_FAILED", "账号角色无效")
+		return
+	}
+	if input.CodeMethod != "" && input.CodeMethod != applenative.MethodTrustedDevice {
+		writeAdminAPIError(c, 400, "VALIDATION_FAILED", "设备码接入不支持短信验证方式")
 		return
 	}
 	if !s.adminAPIRequireAutoLoginPermission(c, &domain.AccountAutoLoginConfig{Enabled: input.EnableAutoLogin, CodeSource: domain.AutoLoginCodeSourceTrustedDeviceLocal}) {
@@ -130,12 +135,15 @@ func (s *Server) taskStage(ctx context.Context, t *store.OperationTask, progress
 	return s.store.AppendTaskEvent(ctx, t.ID, "info", stage, message)
 }
 
-func onboardTaskResult(r applefamily.DeviceOnboardResult) string {
+func onboardTaskResult(r applefamily.DeviceOnboardResult, required ...string) string {
 	value := gin.H{"status": r.Status, "account_id": r.Account.ID, "challenge_id": r.ChallengeID, "steps": r.Steps, "mailbox_bootstrap_warning": r.MailboxBootstrapWarning}
 	if r.Verification != nil {
 		value["method"] = r.Verification.Method
 		value["trusted_phones"] = r.Verification.TrustedPhones
 		value["selected_phone_id"] = r.Verification.SelectedPhoneID
+	}
+	if len(required) > 0 && required[0] == applenative.MethodTrustedDevice {
+		value["code_method"], value["method"], value["selected_phone_id"] = applenative.MethodTrustedDevice, applenative.MethodTrustedDevice, 0
 	}
 	return store.TaskResultJSON(value)
 }
@@ -153,6 +161,13 @@ func onboardTaskDelivery(v *applefamily.NativeAuthResult) (string, int) {
 		}
 	}
 	return method, phoneID
+}
+
+func onboardTaskCodeDelivery(v *applefamily.NativeAuthResult, required string) (string, int) {
+	if required == applenative.MethodTrustedDevice {
+		return applenative.MethodTrustedDevice, 0
+	}
+	return onboardTaskDelivery(v)
 }
 
 func classifyOnboardTaskError(err error) adminAPIAppleError {
@@ -222,7 +237,7 @@ func (s *Server) runOnboardTask(ctx context.Context, t *store.OperationTask) err
 	if r.Account.ID > 0 {
 		t.AccountID = r.Account.ID
 	}
-	t.ResultJSON = onboardTaskResult(r)
+	t.ResultJSON = onboardTaskResult(r, input.CodeMethod)
 	if err != nil {
 		return err
 	}
@@ -246,7 +261,7 @@ func (s *Server) runOnboardTask(ctx context.Context, t *store.OperationTask) err
 	}
 	client := autologincode.NewClient()
 	defer client.Close()
-	method, phoneID := onboardTaskDelivery(r.Verification)
+	method, phoneID := onboardTaskCodeDelivery(r.Verification, input.CodeMethod)
 	if r.Verification != nil {
 		if r.Verification.RequestAfter != nil {
 			wait := r.Verification.RequestAfter.Sub(s.now())
@@ -279,9 +294,9 @@ func (s *Server) runOnboardTask(ctx context.Context, t *store.OperationTask) err
 			return sendErr
 		}
 		if next, ok := sent.(applefamily.NativeAuthResult); ok {
-			method, phoneID = onboardTaskDelivery(&next)
+			method, phoneID = onboardTaskCodeDelivery(&next, input.CodeMethod)
 			r.Verification = &next
-			t.ResultJSON = onboardTaskResult(r)
+			t.ResultJSON = onboardTaskResult(r, input.CodeMethod)
 		}
 		if err = s.taskStage(ctx, t, 60, "poll_code", "本次验证码已发送；仅接受发送时间之后的新码，忽略发送前的六位数字"); err != nil {
 			return err
@@ -303,12 +318,12 @@ func (s *Server) runOnboardTask(ctx context.Context, t *store.OperationTask) err
 				next, e := s.familyService.VerifyDeviceOnboard(ctx, r.Account.ID, t.AdminID, r.ChallengeID, code.Code, method, phoneID)
 				code.Code = ""
 				if e == nil {
-					t.ResultJSON = onboardTaskResult(next)
+					t.ResultJSON = onboardTaskResult(next, input.CodeMethod)
 					if next.ChallengeID == "" {
 						return s.completeOnboardTask(ctx, t, next)
 					}
 					r = next
-					method, phoneID = onboardTaskDelivery(next.Verification)
+					method, phoneID = onboardTaskCodeDelivery(next.Verification, input.CodeMethod)
 				}
 				if e != nil && !errors.Is(e, applenative.ErrVerificationCode) {
 					return e

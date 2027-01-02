@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 	"icloud-api/internal/applefamily"
 	"icloud-api/internal/config"
 	"icloud-api/internal/domain"
@@ -37,6 +38,16 @@ func TestTaskCenterHTTPPostgresIsolation(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := &Server{store: st, cipher: cipher, now: time.Now, cfg: config.Config{TaskCenterEnabled: true}, familyService: &applefamily.Service{}, logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	// Historical batch jobs load the operator from the database, so a denied
+	// session must refer to a real restricted fixture rather than assumed ID 2.
+	restrictedAdmin, err := st.CreateAdmin(context.Background(), "task-test-"+uuid.NewString(), "unused-integration-hash")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.DeleteAdmin(context.Background(), restrictedAdmin.ID)
+	if err = st.SetAccountGrant(context.Background(), store.AccountGrant{AdminID: restrictedAdmin.ID, AccountID: 0, PermissionsJSON: "[]", GrantedBy: 1}); err != nil {
+		t.Fatal(err)
+	}
 	request := func(method, path, body, id string, restricted bool, handler gin.HandlerFunc) *httptest.ResponseRecorder {
 		w := httptest.NewRecorder()
 		c, _ := gin.CreateTestContext(w)
@@ -45,7 +56,7 @@ func TestTaskCenterHTTPPostgresIsolation(t *testing.T) {
 		adminID := int64(1)
 		permissions := map[int64]map[string]bool{0: {"view": true, "manage_account": true, "approve_signin": true, "write_hme_family": true}}
 		if restricted {
-			adminID = 2
+			adminID = restrictedAdmin.ID
 			permissions = map[int64]map[string]bool{}
 		}
 		c.Set(sessionKey, domain.Session{AdminID: adminID, Username: "integration"})

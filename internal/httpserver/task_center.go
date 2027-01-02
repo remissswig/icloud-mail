@@ -219,7 +219,7 @@ func (s *Server) adminListTaskCenter(c *gin.Context) {
 		if status != "" && t.Status != status || source != "" && t.Source != source {
 			continue
 		}
-		if q != "" && !strings.Contains(strings.ToLower(t.Title+" "+t.Target+" "+t.ID+" "+strconv.FormatInt(t.AccountID, 10)), q) {
+		if q != "" && !strings.Contains(strings.ToLower(t.Title+" "+t.Target+" "+t.ID+" "+t.RequestID+" "+strconv.FormatInt(t.AccountID, 10)), q) {
 			continue
 		}
 		filtered = append(filtered, t)
@@ -444,6 +444,7 @@ func (s *Server) adminVerifyOnboardTask(c *gin.Context) {
 	var r struct {
 		ChallengeID string `json:"challenge_id"`
 		Method      string `json:"method"`
+		CodeMethod  string `json:"code_method"`
 	}
 	if json.Unmarshal([]byte(task.ResultJSON), &r) != nil || r.ChallengeID == "" {
 		writeAdminAPIError(c, 409, "CHALLENGE_EXPIRED", "验证已过期，请在账号详情继续登录")
@@ -454,6 +455,10 @@ func (s *Server) adminVerifyOnboardTask(c *gin.Context) {
 	}
 	if input.Method == "" {
 		input.Method = "trusted_device"
+	}
+	if r.CodeMethod == "trusted_device" && input.Method != "trusted_device" {
+		writeAdminAPIError(c, 400, "VALIDATION_FAILED", "此任务使用设备码验证，请提交设备码")
+		return
 	}
 	if input.Method == "trusted_device" {
 		input.PhoneID = 0
@@ -473,7 +478,7 @@ func (s *Server) adminVerifyOnboardTask(c *gin.Context) {
 	}
 	if result.ChallengeID != "" {
 		task.Status = "waiting"
-		task.ResultJSON = onboardTaskResult(result)
+		task.ResultJSON = onboardTaskResult(result, r.CodeMethod)
 		err = s.store.UpdateOperationTask(ctx, task)
 	} else {
 		err = s.completeOnboardTask(ctx, &task, result)

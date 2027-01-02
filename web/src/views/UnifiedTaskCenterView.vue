@@ -65,7 +65,7 @@
         <el-form v-if="detail.task.can_verify" class="task-verify" label-position="top" @submit.prevent="verify">
           <el-alert type="warning" title="等待 Apple 双重验证" description="自动接码未完成或未配置接码地址。输入验证码继续已有接入，不会重新创建设备；验证码过期可在待办验证中重新发送。" :closable="false" />
           <el-form-item label="6 位验证码"><el-input v-model="code" maxlength="6" inputmode="numeric" autocomplete="one-time-code" /></el-form-item>
-          <el-form-item label="验证方式"><el-select v-model="verifyMethod"><el-option label="可信设备验证码" value="trusted_device" /><el-option label="短信验证码" value="sms" /></el-select></el-form-item>
+          <el-form-item label="验证方式"><el-select v-model="verifyMethod" :disabled="detail.result?.code_method === 'trusted_device'"><el-option label="可信设备验证码" value="trusted_device" /><el-option v-if="detail.result?.code_method !== 'trusted_device'" label="短信验证码" value="sms" /></el-select></el-form-item>
           <el-form-item v-if="verifyMethod === 'sms' && detail.result?.trusted_phones?.length" label="已接收验证码的手机号"><el-select v-model="phoneID"><el-option v-for="phone in detail.result.trusted_phones" :key="phone.id" :value="phone.id" :label="phone.label || `Phone #${phone.id}`" /></el-select></el-form-item>
           <el-button type="primary" native-type="submit" :loading="verifying">提交验证码并继续</el-button>
           <el-button @click="router.push({ name: 'approvals' })">待办验证</el-button>
@@ -152,6 +152,7 @@ async function verify() {
   finally { code.value = ""; verifying.value = false; }
 }
 onMounted(async () => {
+	if (route.query.q) query.value = String(route.query.q);
   controller = new AbortController(); await refresh();
   if (route.query.task) await openTask(String(route.query.task));
   timer = setInterval(() => { if (!autoRefresh.value || document.hidden) return; void refresh(); if (drawer.value && !verifying.value) void loadDetail(); }, 4000);

@@ -10,6 +10,9 @@ export function getTaskCenter(id, options = {}) {
 export function createOnboardTask(payload, csrfToken) {
   return apiRequest("/task-center/onboard", { method: "POST", body: payload, csrfToken });
 }
+export function importOnboardTasks(payload, csrfToken) {
+  return apiRequest("/task-center/onboard/import", { method: "POST", body: payload, csrfToken });
+}
 export function retryTaskCenter(id, csrfToken) {
   return apiRequest(`/task-center/${encodeURIComponent(id)}/retry`, { method: "POST", body: {}, csrfToken });
 }
