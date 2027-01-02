@@ -455,6 +455,9 @@ func (s *Server) adminVerifyOnboardTask(c *gin.Context) {
 	if input.Method == "" {
 		input.Method = "trusted_device"
 	}
+	if input.Method == "trusted_device" {
+		input.PhoneID = 0
+	}
 	if err = s.store.BeginOperationTaskVerification(ctx, task.ID); err != nil {
 		s.batchError(c, err)
 		return

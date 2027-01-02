@@ -139,6 +139,32 @@ func onboardTaskResult(r applefamily.DeviceOnboardResult) string {
 	}
 	return store.TaskResultJSON(value)
 }
+
+// A selected phone is a UI convenience even for trusted-device challenges.
+// Apple requires phoneID=0 unless the delivery method is SMS.
+func onboardTaskDelivery(v *applefamily.NativeAuthResult) (string, int) {
+	method, phoneID := applenative.MethodTrustedDevice, 0
+	if v != nil {
+		if v.Method != "" {
+			method = v.Method
+		}
+		if method == applenative.MethodSMS && v.SelectedPhoneID != nil {
+			phoneID = *v.SelectedPhoneID
+		}
+	}
+	return method, phoneID
+}
+
+func classifyOnboardTaskError(err error) adminAPIAppleError {
+	if errors.Is(err, autologincode.ErrInvalidURL) {
+		return adminAPIAppleError{Status: http.StatusBadRequest, Code: "CODE_PROVIDER_URL_INVALID", Message: "接码地址无效或解析到了非公网地址，请检查接码地址"}
+	}
+	if rule, _, ok := matchAppleSentinelRule(err, appleOperationSentinelRules); ok {
+		return adminAPIAppleError{Status: rule.status, Code: rule.code, Message: rule.message}
+	}
+	return classifyAdminAPIAppleError(err)
+}
+
 func (s *Server) runOnboardTask(ctx context.Context, t *store.OperationTask) error {
 	admin, err := s.store.GetAdminByID(ctx, t.AdminID)
 	if err != nil || admin.Disabled {
@@ -220,15 +246,8 @@ func (s *Server) runOnboardTask(ctx context.Context, t *store.OperationTask) err
 	}
 	client := autologincode.NewClient()
 	defer client.Close()
-	method := "trusted_device"
-	phoneID := 0
+	method, phoneID := onboardTaskDelivery(r.Verification)
 	if r.Verification != nil {
-		if r.Verification.Method != "" {
-			method = r.Verification.Method
-		}
-		if r.Verification.SelectedPhoneID != nil {
-			phoneID = *r.Verification.SelectedPhoneID
-		}
 		if r.Verification.RequestAfter != nil {
 			wait := r.Verification.RequestAfter.Sub(s.now())
 			if wait > 90*time.Second {
@@ -260,12 +279,9 @@ func (s *Server) runOnboardTask(ctx context.Context, t *store.OperationTask) err
 			return sendErr
 		}
 		if next, ok := sent.(applefamily.NativeAuthResult); ok {
-			if next.Method != "" {
-				method = next.Method
-			}
-			if next.SelectedPhoneID != nil {
-				phoneID = *next.SelectedPhoneID
-			}
+			method, phoneID = onboardTaskDelivery(&next)
+			r.Verification = &next
+			t.ResultJSON = onboardTaskResult(r)
 		}
 		if err = s.taskStage(ctx, t, 60, "poll_code", "本次验证码已发送；仅接受发送时间之后的新码，忽略发送前的六位数字"); err != nil {
 			return err
@@ -292,9 +308,7 @@ func (s *Server) runOnboardTask(ctx context.Context, t *store.OperationTask) err
 						return s.completeOnboardTask(ctx, t, next)
 					}
 					r = next
-					if next.Verification != nil && next.Verification.Method != "" {
-						method = next.Verification.Method
-					}
+					method, phoneID = onboardTaskDelivery(next.Verification)
 				}
 				if e != nil && !errors.Is(e, applenative.ErrVerificationCode) {
 					return e
@@ -366,7 +380,7 @@ func (s *Server) runTaskCenterWorker(ctx context.Context) {
 				op, cancel := context.WithTimeout(netproxy.WithoutManualEgress(ctx), 10*time.Minute)
 				defer cancel()
 				if e := s.runOnboardTask(op, &t); e != nil {
-					api := classifyAdminAPIAppleError(e)
+					api := classifyOnboardTaskError(e)
 					s.failOperationTask(context.WithoutCancel(ctx), t, api.Code, api.Message)
 				}
 			}()

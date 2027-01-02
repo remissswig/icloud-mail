@@ -2,6 +2,9 @@ package httpserver
 
 import (
 	"encoding/json"
+	"fmt"
+	"icloud-api/internal/applefamily"
+	"icloud-api/internal/applenative"
 	"icloud-api/internal/autologincode"
 	"icloud-api/internal/secure"
 	"icloud-api/internal/store"
@@ -9,6 +12,43 @@ import (
 	"testing"
 	"time"
 )
+
+func TestOnboardTaskDeliveryKeepsPhoneOnlyForSMS(t *testing.T) {
+	phone := 2
+	for _, tc := range []struct {
+		name   string
+		value  *applefamily.NativeAuthResult
+		method string
+		phone  int
+	}{
+		{"default", nil, applenative.MethodTrustedDevice, 0},
+		{"trusted_device_with_selected_phone_regression", &applefamily.NativeAuthResult{Method: applenative.MethodTrustedDevice, SelectedPhoneID: &phone}, applenative.MethodTrustedDevice, 0},
+		{"sms_keeps_selected_phone", &applefamily.NativeAuthResult{Method: applenative.MethodSMS, SelectedPhoneID: &phone}, applenative.MethodSMS, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			method, phoneID := onboardTaskDelivery(tc.value)
+			if method != tc.method || phoneID != tc.phone {
+				t.Fatalf("got %s/%d want %s/%d", method, phoneID, tc.method, tc.phone)
+			}
+		})
+	}
+}
+
+func TestOnboardTaskErrorsPreserveVerificationCause(t *testing.T) {
+	for _, tc := range []struct {
+		err  error
+		code string
+	}{
+		{applefamily.ErrVerificationMethod, "VALIDATION_FAILED"},
+		{applefamily.ErrPhoneSelection, "APPLE_PHONE_SELECTION_REQUIRED"},
+		{applefamily.ErrChallengeExpired, "APPLE_CHALLENGE_EXPIRED"},
+		{autologincode.ErrInvalidURL, "CODE_PROVIDER_URL_INVALID"},
+	} {
+		if got := classifyOnboardTaskError(fmt.Errorf("wrapped: %w", tc.err)); got.Code != tc.code {
+			t.Fatalf("got %s want %s", got.Code, tc.code)
+		}
+	}
+}
 
 func TestTaskOnboardRecordParser(t *testing.T) {
 	login, password, url, err := parseOnboardRecord(`a@example.com---- p a s s ----https\://codes.example.com/get?id=1----2`)
