@@ -150,16 +150,24 @@ func (s *Server) taskCenterItems(c *gin.Context) ([]taskCenterItem, error) {
 		}
 		status := taskState(j.Status)
 		stage := "定时任务，等待下一次调度"
-		if j.Status == "running" {
+		progress := 0
+		switch status {
+		case "running":
 			stage = "执行中"
+		case "succeeded":
+			stage, progress = "已完成", 100
+		case "failed":
+			stage = "执行失败"
+		case "cancelled":
+			stage = "已取消 / 停用"
 		}
-		if j.LastErrorCode != "" {
+		if j.LastErrorCode != "" && status != "succeeded" && status != "cancelled" {
 			stage = "调度错误 / 退避等待"
 			if status == "queued" {
 				status = "waiting"
 			}
 		}
-		out = append(out, taskCenterItem{ID: "runtime~" + j.ID, NativeID: j.ID, Source: "runtime", Kind: j.JobType, Title: taskKindTitle(j.JobType), Status: status, AccountID: j.AccountID, Stage: stage, Indeterminate: status == "running", Attempts: j.Attempts, ErrorCode: j.LastErrorCode, ErrorMessage: j.LastErrorMessage, CanRetry: (j.Status == "failed" || j.Status == "dead_letter") && grants.allows(j.AccountID, adminPermissionManageAccount), CreatedAt: j.CreatedAt, UpdatedAt: j.UpdatedAt, DetailPath: "/accounts/" + strconv.FormatInt(j.AccountID, 10)})
+		out = append(out, taskCenterItem{ID: "runtime~" + j.ID, NativeID: j.ID, Source: "runtime", Kind: j.JobType, Title: taskKindTitle(j.JobType), Status: status, AccountID: j.AccountID, Progress: progress, Stage: stage, Indeterminate: status == "running", Attempts: j.Attempts, ErrorCode: j.LastErrorCode, ErrorMessage: j.LastErrorMessage, CanRetry: (j.Status == "failed" || j.Status == "dead_letter") && grants.allows(j.AccountID, adminPermissionManageAccount), CreatedAt: j.CreatedAt, UpdatedAt: j.UpdatedAt, DetailPath: "/accounts/" + strconv.FormatInt(j.AccountID, 10)})
 	}
 	special, err := s.store.TaskCenterSpecializedJobs(ctx)
 	if err != nil {
