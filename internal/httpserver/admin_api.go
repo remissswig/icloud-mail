@@ -230,6 +230,10 @@ type adminAPISessionDTO struct {
 }
 
 type adminAPIAccountDTO struct {
+	AccountLocked            bool                     `json:"account_locked"`
+	RiskState                string                   `json:"risk_state,omitempty"`
+	RiskReasonCode           string                   `json:"risk_reason_code,omitempty"`
+	RiskReasonDetail         string                   `json:"risk_reason_detail,omitempty"`
 	AccountRole              string                   `json:"account_role"`
 	ID                       int64                    `json:"id"`
 	Name                     string                   `json:"name"`
@@ -265,6 +269,9 @@ type adminAPIAccountDTO struct {
 	FamilyOrganizerAccountID int64                    `json:"family_organizer_account_id,omitempty"`
 	FamilyOrganizerEmail     string                   `json:"family_organizer_email,omitempty"`
 	FamilyMembersCount       int                      `json:"family_members_count,omitempty"`
+	NativeSessionStatus      string                   `json:"native_session_status,omitempty"`
+	NativeAuthenticated      bool                     `json:"native_authenticated"`
+	HasSavedPassword         bool                     `json:"has_saved_password"`
 	WebKeepalive             *webKeepaliveDTO         `json:"web_keepalive,omitempty"`
 	SyncProgress             *adminAPISyncProgressDTO `json:"sync_progress,omitempty"`
 	Proxy                    adminAPIProxyDTO         `json:"proxy"`
@@ -285,9 +292,24 @@ type webKeepaliveDTO struct {
 	NextKeepalive *string `json:"next_keepalive_at,omitempty"`
 }
 
+func (dto *adminAPIAccountDTO) applyRiskSignals(sig store.AccountHealthSignals) {
+	dto.RiskState, dto.RiskReasonCode, dto.RiskReasonDetail = sig.RiskState, sig.RiskReasonCode, sig.RiskReasonDetail
+	dto.AccountLocked = strings.EqualFold(sig.RiskState, domain.RiskStateFrozenLocked)
+	if dto.AccountLocked {
+		dto.HealthBucket = "locked"
+		dto.NativeAuthenticated = false
+		dto.NativeSessionStatus = "locked"
+		dto.WebKeepalive = &webKeepaliveDTO{Status: "locked"}
+		dto.CredentialExpiresAt = nil
+	}
+}
+
 func (s *Server) buildWebKeepaliveDTO(ctx context.Context, accountID int64, info hmesync.SessionInfo) webKeepaliveDTO {
 	var state store.AccountPageState
 	if s.store != nil {
+		if risk, err := s.store.GetAccountRiskState(ctx, accountID); err == nil && risk.State == domain.RiskStateFrozenLocked {
+			return webKeepaliveDTO{Status: "locked"}
+		}
 		if acc, err := s.store.GetAccount(ctx, accountID); err == nil && !acc.Enabled {
 			return webKeepaliveDTO{Enabled: false, Status: "disabled"}
 		}
@@ -458,6 +480,14 @@ type adminAPIAutoCreationDTO struct {
 	TodayCreatedSince  string   `json:"today_created_since"`
 	LastError          string   `json:"last_error"`
 	PendingKeyCount    int      `json:"pending_key_count"`
+	HourlyLimit        int      `json:"hourly_limit,omitempty"`
+	DailyLimit         int      `json:"daily_limit,omitempty"`
+	AccountHourlyLimit int      `json:"account_hourly_limit,omitempty"`
+	WebHourlyLimit     int      `json:"web_hourly_limit,omitempty"`
+	MinIntervalSeconds int      `json:"min_interval_seconds,omitempty"`
+	PolicyTier         string   `json:"policy_tier,omitempty"`
+	PolicyReason       string   `json:"policy_reason,omitempty"`
+	PolicyRecoverAt    *string  `json:"policy_recover_at,omitempty"`
 }
 
 type adminAPIAutoCreationRequest struct {
@@ -751,6 +781,11 @@ func safeHMESessionInfo(ctx context.Context, raw any, accountID int64) (info hme
 func (s *Server) adminAPIAccountFromDomain(account domain.Account) adminAPIAccountDTO {
 	ctx := context.Background()
 	dto := s.adminAPIAccountMetadata(ctx, account)
+	if s.store != nil && s.cipher != nil && account.Enabled && effectiveMailboxType(account.MailboxType) != domain.MailboxTypeCustom {
+		if cfg, err := s.store.GetAccountAutoLoginConfig(ctx, account.ID); err == nil && cfg.Revision >= 1 {
+			dto.HasSavedPassword = s.hasSavedPasswordFromCiphertext(account, cfg.CredentialsCiphertext)
+		}
+	}
 	if !account.Enabled {
 		v := webKeepaliveDTO{Enabled: false, Status: "disabled"}
 		dto.WebKeepalive = &v

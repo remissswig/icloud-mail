@@ -290,6 +290,63 @@ func adminAPIAutoCreationFromSchedule(schedule domain.AliasCreationSchedule, app
 	}
 }
 
+type creationPolicyResolver interface {
+	ResolveEffectiveCreationPolicy(context.Context, int64, time.Time) (domain.CreationCadencePolicy, error)
+}
+
+type creationPolicyInspector interface {
+	InspectEffectiveCreationPolicy(context.Context, int64, time.Time) (store.CreationPolicyResolution, error)
+}
+
+var adminCreationPolicyResolver = func(s *Server) creationPolicyResolver {
+	if s == nil || s.store == nil {
+		return nil
+	}
+	return s.store
+}
+
+func (s *Server) applyEffectiveCreationPolicyToDTO(ctx context.Context, accountID int64, dto *adminAPIAutoCreationDTO) {
+	if dto == nil || accountID < 1 {
+		return
+	}
+	resolver := adminCreationPolicyResolver(s)
+	if resolver == nil {
+		return
+	}
+	now := time.Now().UTC()
+	if s.now != nil {
+		now = s.now().UTC()
+	}
+	var policy domain.CreationCadencePolicy
+	var reason string
+	var recoverAt *time.Time
+	if inspector, ok := resolver.(creationPolicyInspector); ok {
+		res, err := inspector.InspectEffectiveCreationPolicy(ctx, accountID, now)
+		if err != nil {
+			policy = domain.DefaultCreationCadencePolicy()
+		} else {
+			policy = res.Policy
+			reason = res.Reason
+			recoverAt = res.RecoverAt
+		}
+	} else {
+		resolved, err := resolver.ResolveEffectiveCreationPolicy(ctx, accountID, now)
+		if err != nil {
+			policy = domain.DefaultCreationCadencePolicy()
+		} else {
+			policy = resolved
+		}
+	}
+	dto.HourlyLimit = policy.HourlyLimit()
+	dto.DailyLimit = policy.EffectiveDailyLimit()
+	dto.AccountHourlyLimit = policy.AccountHourly
+	dto.WebHourlyLimit = policy.WebHourly
+	dto.MinIntervalSeconds = int(policy.EffectiveMinInterval().Seconds())
+	dto.PolicyTier = policy.ProfileName()
+	dto.PolicyReason = reason
+	dto.PolicyRecoverAt = adminAPIOptionalTime(recoverAt)
+}
+
 func (s *Server) adminAPIAliasesFromDomain(aliases []domain.Alias, contexts ...*gin.Context) ([]adminAPIAliasDTO, error) {
 	result := make([]adminAPIAliasDTO, 0, len(aliases))
 	ids := make([]int64, 0, len(aliases))

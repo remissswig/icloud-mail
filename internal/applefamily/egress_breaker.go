@@ -224,6 +224,8 @@ type EgressPermit struct {
 
 type EgressBreaker struct {
 	mu                      sync.Mutex
+	persistMu               sync.RWMutex
+	persister               *egressBreakerPersister
 	now                     func() time.Time
 	threshold               int
 	window                  time.Duration
@@ -326,6 +328,36 @@ func (b *EgressBreaker) IsOpenFor(identity EgressIdentity, manual bool) bool {
 		return false
 	}
 	return b.IsOpen(identity)
+}
+
+// RouteState performs a side-effect-free read-only lookup of a shared egress
+// route fingerprint ("direct" or "egress:<sha256>"), returning "open",
+// "half_open", or "closed" along with any remaining cooldown hint.
+func (b *EgressBreaker) RouteState(egressKey string) (state string, retryAfter time.Duration) {
+	if b == nil {
+		return "closed", 0
+	}
+	key := strings.TrimSpace(egressKey)
+	if key == "" {
+		key = "direct"
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	c := b.circuits[key]
+	if c == nil {
+		return "closed", 0
+	}
+	now := b.now()
+	if !c.until.IsZero() && now.Before(c.until) {
+		return "open", c.until.Sub(now)
+	}
+	if c.blocksSharedRate(now) {
+		return "open", c.sharedRateUntil.Sub(now)
+	}
+	if !c.until.IsZero() || c.probe {
+		return "half_open", 0
+	}
+	return "closed", 0
 }
 
 // OpenError performs a side-effect-free read-only check and returns structured
@@ -651,12 +683,7 @@ func (b *EgressBreaker) buildPersistedRecordLocked(key string, c *egressCircuit)
 }
 
 func (b *EgressBreaker) notificationLocked(key string, c *egressCircuit) egressStateNotification {
-	if b.persistSeq == nil {
-		b.persistSeq = make(map[string]uint64)
-	}
-	b.persistCounter++
-	seq := b.persistCounter
-	b.persistSeq[key] = seq
+	seq := b.advancePersistSequenceLocked(key)
 	rec := b.buildPersistedRecordLocked(key, c)
 	return egressStateNotification{
 		key:           rec.EgressKey,
@@ -666,6 +693,15 @@ func (b *EgressBreaker) notificationLocked(key string, c *egressCircuit) egressS
 		trippedByRisk: rec.TrippedByRisk,
 		affectedCount: rec.AffectedCount,
 	}
+}
+
+func (b *EgressBreaker) advancePersistSequenceLocked(key string) uint64 {
+	if b.persistSeq == nil {
+		b.persistSeq = make(map[string]uint64)
+	}
+	b.persistCounter++
+	b.persistSeq[key] = b.persistCounter
+	return b.persistCounter
 }
 
 func dispatchStateChanges(cb EgressStateChangeCallback, seqCB EgressSequencedStateChangeCallback, notes []egressStateNotification) {
@@ -1011,6 +1047,50 @@ func (b *EgressBreaker) RecordRiskEvent(identity EgressIdentity, err error) {
 	}
 	b.mu.Unlock()
 	dispatchStateChanges(cb, seqCB, notes)
+}
+
+// ClearAccount fences queued callbacks and lets already-started writes finish
+// before the caller deletes the account's rows. Shared routes stay intact.
+func (b *EgressBreaker) ClearAccount(accountID int64) {
+	if b == nil || accountID <= 0 {
+		return
+	}
+	suffix := egressAccountKey("", accountID)
+	b.persistMu.Lock()
+	defer b.persistMu.Unlock()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	keys := make(map[string]struct{})
+	collect := func(key string) {
+		if strings.HasSuffix(key, suffix) {
+			keys[key] = struct{}{}
+		}
+	}
+	for key := range b.circuits {
+		collect(key)
+	}
+	for key := range b.persistSeq {
+		collect(key)
+	}
+	if p := b.persister; p != nil {
+		p.mu.Lock()
+		for key := range p.dirty {
+			collect(key)
+		}
+		for key := range p.lastObserved {
+			collect(key)
+		}
+		for key := range keys {
+			delete(p.dirty, key)
+			delete(p.lastObserved, key)
+		}
+		p.mu.Unlock()
+	}
+	for key := range keys {
+		delete(b.circuits, key)
+		b.advancePersistSequenceLocked(key)
+		b.markKeyTouchedLocked(key)
+	}
 }
 
 func (b *EgressBreaker) Reset(fingerprint string) bool {

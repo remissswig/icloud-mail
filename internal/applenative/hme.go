@@ -25,6 +25,14 @@ func NewHMEClient(transport http.RoundTripper, timeout time.Duration, session do
 	return &HMEClient{settings: newNativeAccountSettings(transport, timeout, session, headers)}
 }
 
+// SetHeaderSource configures an optional per-hop Anisette header source so each
+// HME request and discovery hop uses fresh one-time Anisette headers.
+func (c *HMEClient) SetHeaderSource(source func(context.Context) (map[string]string, error)) {
+	if c != nil && c.settings != nil {
+		c.settings.headerSource = source
+	}
+}
+
 func (c *HMEClient) Close() { c.settings.http.CloseIdleConnections() }
 
 func (c *HMEClient) ServiceDataURLs() map[string]string { return c.settings.snapshot() }
@@ -80,7 +88,7 @@ func (c *HMEClient) requestWithEmptyPolicy(ctx context.Context, method, path str
 		}
 		defer clear(body)
 	}
-	response, status, err := c.settings.requestAllowForbidden(ctx, method, endpoint, body)
+	response, status, err := c.settings.requestHME(ctx, method, endpoint, body)
 	defer clear(response)
 	if err != nil {
 		return nil, status, err
@@ -120,7 +128,7 @@ func (c *HMEClient) listPage(ctx context.Context, path string) (apple.ListResult
 	if err != nil {
 		return apple.ListResult{}, 0, err
 	}
-	data, status, err := c.settings.requestAllowForbidden(ctx, http.MethodGet, endpoint, nil)
+	data, status, err := c.settings.requestHME(ctx, http.MethodGet, endpoint, nil)
 	defer clear(data)
 	if err != nil {
 		return apple.ListResult{}, status, err
@@ -648,10 +656,9 @@ func parseNativeHMEError(status int, body []byte) error {
 		cause = ErrRiskBlocked
 		retryable = false
 	case status == http.StatusUnauthorized || status == http.StatusMisdirectedRequest || status == 450 ||
-		errCode == "401" || errCode == "421" || upperCode == "UNAUTHORIZED" || upperCode == "UNAUTHENTICATED":
+		errCode == "401" || errCode == "421" || errCode == "450" || upperCode == "UNAUTHORIZED" || upperCode == "UNAUTHENTICATED":
 		kind = apple.ErrHMEAuthentication
 		reasonCode = "authentication_required"
-		cause = ErrNativeSessionExpired
 		retryable = false
 	case status == http.StatusForbidden || errCode == "403":
 		kind = apple.ErrService

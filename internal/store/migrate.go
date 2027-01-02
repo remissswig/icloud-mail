@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"strings"
 )
 
 // Keep the durable schema version at v8 for compatibility with deployments
@@ -17,7 +18,17 @@ func (s *Store) Migrate(ctx context.Context) error {
 }
 
 func (s *Store) migratePostgres(ctx context.Context) error {
+	if ready, err := s.isSchemaRuntimeGuardCurrent(ctx); err != nil {
+		return fmt.Errorf("check postgres migration fast path: %w", err)
+	} else if ready {
+		return nil
+	}
 	return s.withPostgresMigrationSession(ctx, func(conn *sql.Conn) error {
+		if ready, err := s.isSchemaRuntimeGuardCurrentOnConn(ctx, conn); err != nil {
+			return fmt.Errorf("recheck postgres migration fast path: %w", err)
+		} else if ready {
+			return nil
+		}
 		return s.migratePostgresOnConn(ctx, conn)
 	})
 }
@@ -111,18 +122,14 @@ func (s *Store) migratePostgresOnConn(ctx context.Context, conn *sql.Conn) error
 			return fmt.Errorf("set postgres schema version: %w", err)
 		}
 	}
-	for _, statement := range postgresAliasCredentialModeConvergence {
-		if _, err := s.txExecContext(ctx, tx, statement); err != nil {
-			return fmt.Errorf("converge postgres alias credential schema: %w", err)
-		}
+	if err := s.convergePostgresAliasCredentialMode(ctx, tx); err != nil {
+		return fmt.Errorf("converge postgres alias credential schema: %w", err)
 	}
 	if err := s.convergePostgresMailGroupSchema(ctx, tx); err != nil {
 		return fmt.Errorf("converge postgres mail group schema: %w", err)
 	}
-	for _, statement := range postgresSchemaConvergence {
-		if _, err := s.txExecContext(ctx, tx, statement); err != nil {
-			return fmt.Errorf("converge postgres schema: %w", err)
-		}
+	if err := s.convergePostgresSchema(ctx, tx); err != nil {
+		return fmt.Errorf("converge postgres schema: %w", err)
 	}
 	if err := s.migrateSchemaRevisions(ctx, tx); err != nil {
 		return err
@@ -152,15 +159,106 @@ DO $icloud_epoch$
 DECLARE
 	schema_name text := current_schema();
 	tbl text;
-	update_columns text;
+	kind text;
+	relation_name text;
+	event_name text;
+	refs text;
 BEGIN
-	IF to_regproc(format('%I.icloud_notify_mailbox_epoch', schema_name)) IS NULL THEN
-		CREATE OR REPLACE FUNCTION icloud_notify_mailbox_epoch() RETURNS trigger LANGUAGE plpgsql AS $fn$
-		BEGIN
+	CREATE OR REPLACE FUNCTION icloud_notify_mailbox_epoch() RETURNS trigger LANGUAGE plpgsql AS $fn$
+	DECLARE
+		source_sql text;
+		kind text;
+		ids text[];
+		slots text[];
+		lo integer := 1;
+		hi integer;
+		payload text;
+	BEGIN
+		IF TG_OP = 'TRUNCATE' OR TG_NARGS = 0 THEN
+			PERFORM pg_notify('icloud_mailbox_epoch_v2', 'g:' || octet_length(TG_TABLE_SCHEMA)::text || ':' || TG_TABLE_SCHEMA);
 			PERFORM pg_notify('icloud_mailbox_epoch', TG_TABLE_SCHEMA);
 			RETURN NULL;
-		END;
-		$fn$;
+		END IF;
+		kind := TG_ARGV[0];
+		source_sql := CASE TG_OP
+			WHEN 'INSERT' THEN 'SELECT * FROM new_rows'
+			WHEN 'DELETE' THEN 'SELECT * FROM old_rows'
+			ELSE 'SELECT * FROM old_rows UNION ALL SELECT * FROM new_rows' END;
+		IF kind = 'k' THEN
+			IF TG_OP = 'UPDATE' THEN
+				source_sql := $changes$
+					SELECT COALESCE(o.id,n.id) AS id, o.api_key_hash AS old_key, n.api_key_hash AS new_key
+					FROM old_rows o FULL JOIN new_rows n USING (id)
+					WHERE (to_jsonb(o) - 'last_accessed_at')
+						IS DISTINCT FROM (to_jsonb(n) - 'last_accessed_at')
+				$changes$;
+			ELSE
+				source_sql := format('SELECT id, api_key_hash AS old_key, api_key_hash AS new_key FROM (%s) r', source_sql);
+			END IF;
+			-- One slot string per id keeps both sides of a rotation in the same packet.
+			EXECUTE format($keys$
+				SELECT array_agg(id::text ORDER BY id), array_agg(concat_ws(',', prev, NULLIF(curr,prev)) ORDER BY id)
+				FROM (SELECT id,
+					CASE WHEN octet_length(old_key) >= 2 THEN get_byte(old_key,0)*256 + get_byte(old_key,1) ELSE 0 END AS prev,
+					CASE WHEN octet_length(new_key) >= 2 THEN get_byte(new_key,0)*256 + get_byte(new_key,1) ELSE 0 END AS curr
+					FROM (%s) changed LIMIT 257) keys
+			$keys$, source_sql) INTO ids, slots;
+		ELSE
+			IF TG_TABLE_NAME = 'archived_messages' THEN
+				-- Cascading deletes also publish former owners through alias_messages.
+				source_sql := format('SELECT am.alias_id FROM (%s) r JOIN %I.alias_messages am ON am.message_id = r.id', source_sql, TG_TABLE_SCHEMA);
+			END IF;
+			EXECUTE format('SELECT array_agg(k) FROM (SELECT DISTINCT %I::text AS k FROM (%s) changed LIMIT 257) keys',
+				CASE WHEN kind = 'm' THEN 'alias_id' ELSE 'id' END, source_sql) INTO ids;
+		END IF;
+		IF ids IS NULL THEN RETURN NULL; END IF;
+		-- Older instances listen for one schema-wide notification per transaction.
+		PERFORM pg_notify('icloud_mailbox_epoch', TG_TABLE_SCHEMA);
+		IF cardinality(ids) > 256 OR EXISTS (SELECT 1 FROM unnest(ids) v
+			WHERE v IS NULL OR v LIKE '%,%' OR v = '' OR v <> btrim(v)) THEN
+			PERFORM pg_notify('icloud_mailbox_epoch_v2', 'g:' || octet_length(TG_TABLE_SCHEMA)::text || ':' || TG_TABLE_SCHEMA);
+			RETURN NULL;
+		END IF;
+		WHILE lo <= cardinality(ids) LOOP
+			hi := LEAST(lo + 63, cardinality(ids));
+			LOOP
+				payload := kind || ':' || octet_length(TG_TABLE_SCHEMA)::text || ':' || TG_TABLE_SCHEMA || ':' ||
+					CASE WHEN kind = 'k' THEN array_to_string(slots[lo:hi], ',') || '|' ELSE '' END || array_to_string(ids[lo:hi], ',');
+				EXIT WHEN octet_length(payload) < 7000;
+				IF hi = lo THEN
+					PERFORM pg_notify('icloud_mailbox_epoch_v2', 'g:' || octet_length(TG_TABLE_SCHEMA)::text || ':' || TG_TABLE_SCHEMA);
+					RETURN NULL;
+				END IF;
+				hi := (lo + hi) / 2;
+			END LOOP;
+			PERFORM pg_notify('icloud_mailbox_epoch_v2', payload);
+			lo := hi + 1;
+		END LOOP;
+		RETURN NULL;
+	END;
+	$fn$;
+
+	CREATE OR REPLACE FUNCTION icloud_notify_runtime_membership() RETURNS trigger LANGUAGE plpgsql AS $fn$
+	BEGIN
+		PERFORM pg_notify('icloud_mailbox_epoch_v2', 'rt:' || octet_length(TG_TABLE_SCHEMA)::text || ':' || TG_TABLE_SCHEMA || ':changed');
+		RETURN NULL;
+	END;
+	$fn$;
+	IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid = to_regclass(format('%I.runtime_instances',schema_name))
+		AND tgname = 'icloud_runtime_membership_trg') THEN
+		EXECUTE format('CREATE TRIGGER icloud_runtime_membership_trg AFTER INSERT OR DELETE OR UPDATE OF stopped_at ON %I.runtime_instances FOR EACH ROW EXECUTE FUNCTION %I.icloud_notify_runtime_membership()', schema_name, schema_name);
+	END IF;
+
+	CREATE OR REPLACE FUNCTION icloud_notify_fastpath_lease() RETURNS trigger LANGUAGE plpgsql AS $fn$
+	BEGIN
+		PERFORM pg_notify('icloud_mailbox_epoch_v2', 'fp:' || octet_length(TG_TABLE_SCHEMA)::text || ':' || TG_TABLE_SCHEMA || ':' || COALESCE(NEW.holder_id, '') || ':' || CASE WHEN NEW.revoked THEN '1' ELSE '0' END);
+		RETURN NULL;
+	END;
+	$fn$;
+	IF to_regclass(format('%I.credential_publish_fastpath_lease', schema_name)) IS NOT NULL
+		AND NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid = to_regclass(format('%I.credential_publish_fastpath_lease', schema_name))
+			AND tgname = 'icloud_fastpath_lease_trg') THEN
+		EXECUTE format('CREATE TRIGGER icloud_fastpath_lease_trg AFTER UPDATE OF holder_id, revoked ON %I.credential_publish_fastpath_lease FOR EACH ROW WHEN (OLD.holder_id IS DISTINCT FROM NEW.holder_id OR OLD.revoked IS DISTINCT FROM NEW.revoked) EXECUTE FUNCTION %I.icloud_notify_fastpath_lease()', schema_name, schema_name);
 	END IF;
 
 	FOREACH tbl IN ARRAY ARRAY[
@@ -174,34 +272,36 @@ BEGIN
 		'latest_messages',
 		'alias_messages',
 		'archived_messages',
-		'alias_receive_revisions'
+		'alias_receive_revisions',
+		'pool_clients',
+		'pool_leases',
+		'credential_publication_generation'
 	] LOOP
-		IF tbl = 'aliases' THEN
-			EXECUTE format('DROP TRIGGER IF EXISTS icloud_mailbox_epoch_trg ON %I.%I', schema_name, tbl);
-			EXECUTE format('DROP TRIGGER IF EXISTS icloud_mailbox_epoch_trg_update ON %I.%I', schema_name, tbl);
-		END IF;
-		IF to_regclass(format('%I.%I', schema_name, tbl)) IS NOT NULL AND NOT EXISTS (
-			SELECT 1
-			FROM pg_trigger t
-			JOIN pg_class c ON c.oid = t.tgrelid
-			JOIN pg_namespace n ON n.oid = c.relnamespace
-			WHERE n.nspname = schema_name
-			  AND c.relname = tbl
-			  AND t.tgname = 'icloud_mailbox_epoch_trg'
-			  AND NOT t.tgisinternal
-		) THEN
-			IF tbl = 'aliases' THEN
-				EXECUTE format('CREATE TRIGGER icloud_mailbox_epoch_trg AFTER INSERT OR DELETE OR TRUNCATE ON %I.%I FOR EACH STATEMENT EXECUTE FUNCTION icloud_notify_mailbox_epoch()', schema_name, tbl);
-				SELECT string_agg(format('%I', a.attname), ', ' ORDER BY a.attnum) INTO update_columns
-				FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid JOIN pg_namespace n ON n.oid = c.relnamespace
-				WHERE n.nspname = schema_name AND c.relname = tbl AND a.attnum > 0 AND NOT a.attisdropped AND a.attname <> 'last_accessed_at';
-				IF update_columns IS NOT NULL THEN
-					EXECUTE format('CREATE TRIGGER icloud_mailbox_epoch_trg_update AFTER UPDATE OF %s ON %I.%I FOR EACH STATEMENT EXECUTE FUNCTION icloud_notify_mailbox_epoch()', update_columns, schema_name, tbl);
-				END IF;
-			ELSE
-				EXECUTE format('CREATE TRIGGER icloud_mailbox_epoch_trg AFTER INSERT OR UPDATE OR DELETE OR TRUNCATE ON %I.%I FOR EACH STATEMENT EXECUTE FUNCTION icloud_notify_mailbox_epoch()', schema_name, tbl);
+		relation_name := format('%I.%I', schema_name, tbl);
+		IF to_regclass(relation_name) IS NULL THEN CONTINUE; END IF;
+		kind := CASE tbl WHEN 'accounts' THEN 'ac' WHEN 'aliases' THEN 'k'
+			WHEN 'pool_clients' THEN 'pc' WHEN 'pool_leases' THEN 'pl'
+			WHEN 'latest_messages' THEN 'm' WHEN 'alias_messages' THEN 'm'
+			WHEN 'archived_messages' THEN 'm' WHEN 'alias_receive_revisions' THEN 'm' END;
+		IF kind IS NULL THEN
+			IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid = to_regclass(relation_name) AND tgname = 'icloud_mailbox_epoch_trg') THEN
+				EXECUTE format('CREATE TRIGGER icloud_mailbox_epoch_trg AFTER INSERT OR UPDATE OR DELETE OR TRUNCATE ON %s FOR EACH STATEMENT EXECUTE FUNCTION %I.icloud_notify_mailbox_epoch()', relation_name, schema_name);
 			END IF;
+			CONTINUE;
 		END IF;
+		IF (SELECT count(*) FROM pg_trigger WHERE tgrelid = to_regclass(relation_name) AND tgname IN
+			('icloud_mailbox_epoch_trg_insert','icloud_mailbox_epoch_trg_update','icloud_mailbox_epoch_trg_delete','icloud_mailbox_epoch_trg_truncate')) = 4 THEN CONTINUE; END IF;
+		EXECUTE format('DROP TRIGGER IF EXISTS icloud_mailbox_epoch_trg ON %s', relation_name);
+		FOREACH event_name IN ARRAY ARRAY['INSERT','UPDATE','DELETE','TRUNCATE'] LOOP
+			refs := CASE event_name
+				WHEN 'INSERT' THEN 'REFERENCING NEW TABLE AS new_rows'
+				WHEN 'DELETE' THEN 'REFERENCING OLD TABLE AS old_rows'
+				WHEN 'UPDATE' THEN 'REFERENCING OLD TABLE AS old_rows NEW TABLE AS new_rows'
+				ELSE '' END;
+			EXECUTE format('DROP TRIGGER IF EXISTS icloud_mailbox_epoch_trg_%s ON %s', lower(event_name), relation_name);
+			EXECUTE format('CREATE TRIGGER icloud_mailbox_epoch_trg_%s AFTER %s ON %s %s FOR EACH STATEMENT EXECUTE FUNCTION %I.icloud_notify_mailbox_epoch(%L)',
+				lower(event_name), event_name, relation_name, refs, schema_name, kind);
+		END LOOP;
 	END LOOP;
 END
 $icloud_epoch$;`)
@@ -296,6 +396,15 @@ func (s *Store) convergeMailGroupNameKeys(ctx context.Context, tx *sql.Tx) error
 			}
 		}
 	}
+	if !changed {
+		idxExists, err := s.pgIndexExists(ctx, tx, "mail_groups", "mail_groups_name_key_uidx")
+		if err != nil {
+			return fmt.Errorf("check mail group name key unique index: %w", err)
+		}
+		if idxExists {
+			return nil
+		}
+	}
 	if _, err := s.txExecContext(ctx, tx,
 		`CREATE UNIQUE INDEX IF NOT EXISTS mail_groups_name_key_uidx ON mail_groups(name_key)`); err != nil {
 		return fmt.Errorf("create mail group name key unique index: %w", err)
@@ -303,18 +412,163 @@ func (s *Store) convergeMailGroupNameKeys(ctx context.Context, tx *sql.Tx) error
 	return nil
 }
 
+func (s *Store) convergePostgresAliasCredentialMode(ctx context.Context, tx *sql.Tx) error {
+	columns := []struct {
+		column string
+		stmt   string
+	}{
+		{"api_key_prefix", postgresAliasCredentialModeConvergence[0]},
+		{"credential_ciphertext", postgresAliasCredentialModeConvergence[1]},
+		{"imap_password_hash", postgresAliasCredentialModeConvergence[2]},
+		{"oauth_client_id", postgresAliasCredentialModeConvergence[3]},
+		{"refresh_token_hash", postgresAliasCredentialModeConvergence[4]},
+		{"credential_version", postgresAliasCredentialModeConvergence[5]},
+		{"credential_mode", postgresAliasCredentialModeConvergence[6]},
+		{"mailbox_uid_validity", postgresAliasCredentialModeConvergence[7]},
+		{"mailbox_uid_next", postgresAliasCredentialModeConvergence[8]},
+	}
+	for _, item := range columns {
+		exists, err := s.pgColumnExists(ctx, tx, "aliases", item.column)
+		if err != nil {
+			return err
+		}
+		if exists {
+			continue
+		}
+		if _, err := s.txExecContext(ctx, tx, item.stmt); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (s *Store) convergePostgresMailGroupSchema(ctx context.Context, tx *sql.Tx) error {
-	for _, statement := range postgresMailGroupSchema {
-		if _, err := s.txExecContext(ctx, tx, statement); err != nil {
+	mailGroupsExists, err := s.pgTableExists(ctx, tx, "mail_groups")
+	if err != nil {
+		return err
+	}
+	if !mailGroupsExists {
+		if _, err := s.txExecContext(ctx, tx, postgresMailGroupSchema[0]); err != nil {
+			return err
+		}
+	}
+	hasNameKey, err := s.pgColumnExists(ctx, tx, "mail_groups", "name_key")
+	if err != nil {
+		return err
+	}
+	if !hasNameKey {
+		if _, err := s.txExecContext(ctx, tx, postgresMailGroupSchema[1]); err != nil {
+			return err
+		}
+	}
+	hasLegacyConstraint, err := s.pgConstraintExists(ctx, tx, "mail_groups", "mail_groups_name_key")
+	if err != nil {
+		return err
+	}
+	if hasLegacyConstraint {
+		if _, err := s.txExecContext(ctx, tx, postgresMailGroupSchema[2]); err != nil {
+			return err
+		}
+	}
+	hasGroupID, err := s.pgColumnExists(ctx, tx, "aliases", "group_id")
+	if err != nil {
+		return err
+	}
+	if !hasGroupID {
+		if _, err := s.txExecContext(ctx, tx, postgresMailGroupSchema[3]); err != nil {
+			return err
+		}
+	}
+	hasGroupIdx, err := s.pgIndexExists(ctx, tx, "aliases", "aliases_group_id_idx")
+	if err != nil {
+		return err
+	}
+	if !hasGroupIdx {
+		if _, err := s.txExecContext(ctx, tx, postgresMailGroupSchema[4]); err != nil {
 			return err
 		}
 	}
 	if err := s.convergeMailGroupNameKeys(ctx, tx); err != nil {
 		return err
 	}
-	if _, err := s.txExecContext(ctx, tx,
-		`ALTER TABLE mail_groups ALTER COLUMN name_key SET NOT NULL`); err != nil {
-		return fmt.Errorf("enforce non-null mail group name keys: %w", err)
+	nameKeyNotNull, err := s.pgColumnIsNotNull(ctx, tx, "mail_groups", "name_key")
+	if err != nil {
+		return err
+	}
+	if !nameKeyNotNull {
+		if _, err := s.txExecContext(ctx, tx,
+			`ALTER TABLE mail_groups ALTER COLUMN name_key SET NOT NULL`); err != nil {
+			return fmt.Errorf("enforce non-null mail group name keys: %w", err)
+		}
+	}
+	return nil
+}
+
+func parseDDLTarget(statement string) (kind, table, name string) {
+	fields := strings.Fields(statement)
+	if len(fields) < 4 {
+		return "", "", ""
+	}
+	cleanIdent := func(tok string) string {
+		if idx := strings.IndexByte(tok, '('); idx >= 0 {
+			tok = tok[:idx]
+		}
+		return strings.ToLower(strings.Trim(tok, `" `))
+	}
+	switch {
+	case strings.EqualFold(fields[0], "CREATE") && strings.EqualFold(fields[1], "TABLE") &&
+		len(fields) >= 6 && strings.EqualFold(fields[2], "IF") && strings.EqualFold(fields[3], "NOT") && strings.EqualFold(fields[4], "EXISTS"):
+		return "table", cleanIdent(fields[5]), ""
+	case strings.EqualFold(fields[0], "CREATE"):
+		idxPos := 1
+		if strings.EqualFold(fields[idxPos], "UNIQUE") {
+			idxPos++
+		}
+		if idxPos+5 < len(fields) && strings.EqualFold(fields[idxPos], "INDEX") &&
+			strings.EqualFold(fields[idxPos+1], "IF") && strings.EqualFold(fields[idxPos+2], "NOT") && strings.EqualFold(fields[idxPos+3], "EXISTS") {
+			idxName := cleanIdent(fields[idxPos+4])
+			if idxPos+6 < len(fields) && strings.EqualFold(fields[idxPos+5], "ON") {
+				return "index", cleanIdent(fields[idxPos+6]), idxName
+			}
+		}
+	}
+	return "", "", ""
+}
+
+func (s *Store) convergePostgresSchema(ctx context.Context, tx *sql.Tx) error {
+	for _, statement := range postgresSchemaConvergence {
+		if statement == alterAliasDeletionJobsAddStartedAt {
+			exists, err := s.pgColumnExists(ctx, tx, "alias_deletion_jobs", "started_at")
+			if err != nil {
+				return err
+			}
+			if exists {
+				continue
+			}
+		} else {
+			kind, table, name := parseDDLTarget(statement)
+			switch kind {
+			case "table":
+				exists, err := s.pgTableExists(ctx, tx, table)
+				if err != nil {
+					return err
+				}
+				if exists {
+					continue
+				}
+			case "index":
+				exists, err := s.pgIndexExists(ctx, tx, table, name)
+				if err != nil {
+					return err
+				}
+				if exists {
+					continue
+				}
+			}
+		}
+		if _, err := s.txExecContext(ctx, tx, statement); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -612,6 +866,7 @@ var postgresMigrateV6ToV7 = []string{
 		message_id BIGINT NOT NULL REFERENCES archived_messages(id) ON DELETE CASCADE,
 		mailbox_uid BIGINT NOT NULL CHECK(mailbox_uid BETWEEN 1 AND 4294967295),
 		otp TEXT NOT NULL DEFAULT '',
+		dedup_message_id TEXT NOT NULL DEFAULT '',
 		created_at BIGINT NOT NULL,
 		PRIMARY KEY(alias_id, message_id),
 		UNIQUE(alias_id, mailbox_uid)
@@ -769,5 +1024,9 @@ var wave1PerformanceQueryIndexes = []queryIndex{
 	{
 		"idx_archived_messages_account_created_bytes",
 		"ON archived_messages (account_id, created_at DESC) INCLUDE (content_bytes)",
+	},
+	{
+		"idx_alias_messages_alias_dedup_message_id",
+		"ON alias_messages (alias_id, dedup_message_id) WHERE dedup_message_id <> ''",
 	},
 }

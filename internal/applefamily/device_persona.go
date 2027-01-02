@@ -10,6 +10,7 @@ import (
 	"icloud-api/internal/apple"
 	"icloud-api/internal/applenative"
 	"icloud-api/internal/domain"
+	"icloud-api/internal/netproxy"
 )
 
 func (s *Service) accountDeviceHeaders(ctx context.Context, accountID int64, identity domain.NativeDeviceSecrets, headers map[string]string) map[string]string {
@@ -281,12 +282,11 @@ func (s *Service) accountDeviceHeadersMode(ctx context.Context, accountID int64,
 		if !isCN || !missing("X-MMe-Country") {
 			set("X-MMe-Country", effectiveCountry)
 		}
-		if missing("X-Apple-Requested-Partition") {
-			if isCN {
-				set("X-Apple-Requested-Partition", "1")
-			} else {
-				set("X-Apple-Requested-Partition", "0")
-			}
+		// 权威分区已知时始终覆写 X-Apple-Requested-Partition，避免沿用上游过期/错误分区头。
+		if isCN {
+			set("X-Apple-Requested-Partition", "1")
+		} else {
+			set("X-Apple-Requested-Partition", "0")
 		}
 		// 即使上游 ClearADI/remote_v3 预填了默认的 en_US，只要账号权威国别/分区非 US
 		// （或权威 LocaleProfile 非 en_US），必须以账号权威 LocaleProfile 强制覆写，保持 Persona 自洽。
@@ -307,6 +307,7 @@ func (s *Service) accountDeviceHeadersMode(ctx context.Context, accountID int64,
 		if proxyTZ != "" {
 			set("X-Apple-I-TimeZone", proxyTZ)
 			set("X-Mme-Timezone", proxyTZ)
+			del("X-Apple-I-TimeZone-Offset")
 		} else {
 			curTZ := strings.TrimSpace(lookupHeader(headers, "X-Apple-I-TimeZone"))
 			if curTZ == "" {
@@ -316,16 +317,28 @@ func (s *Service) accountDeviceHeadersMode(ctx context.Context, accountID int64,
 				if isPlaceholderTimezone(curTZ) {
 					set("X-Apple-I-TimeZone", profile.Timezone)
 					set("X-Mme-Timezone", profile.Timezone)
+					del("X-Apple-I-TimeZone-Offset")
 				}
 			} else if isPlaceholderTimezone(curTZ) {
 				// 清除上游默认 UTC 占位，交由 ResolveDevicePersona 派生一致的确定性美区时区。
 				del("X-Apple-I-TimeZone")
 				del("X-Mme-Timezone")
+				del("X-Apple-I-TimeZone-Offset")
 			}
 		}
-	} else if proxyTZ != "" {
-		set("X-Apple-I-TimeZone", proxyTZ)
-		set("X-Mme-Timezone", proxyTZ)
+	} else {
+		if domain.NormalizeAuthoritativeRegion(region) != "" {
+			if isCN {
+				set("X-Apple-Requested-Partition", "1")
+			} else {
+				set("X-Apple-Requested-Partition", "0")
+			}
+		}
+		if proxyTZ != "" {
+			set("X-Apple-I-TimeZone", proxyTZ)
+			set("X-Mme-Timezone", proxyTZ)
+			del("X-Apple-I-TimeZone-Offset")
+		}
 	}
 
 	if preserveRemotePersona && strings.TrimSpace(lookupHeader(headers, "X-Mme-Client-Info")) != "" && strings.TrimSpace(lookupHeader(headers, "User-Agent")) != "" {
@@ -336,16 +349,55 @@ func (s *Service) accountDeviceHeadersMode(ctx context.Context, accountID int64,
 		if strings.TrimSpace(lookupHeader(headers, "X-Mme-Device-Id")) == "" {
 			set("X-Mme-Device-Id", persona.DeviceID)
 		}
-		if strings.TrimSpace(lookupHeader(headers, "X-Apple-I-SRL-NO")) == "" {
+		remoteModel := remoteClientInfoModel(clientInfo)
+		localModel := strings.TrimSpace(persona.HardwareProfile.ModelIdentifier)
+		curSerial := strings.TrimSpace(lookupHeader(headers, "X-Apple-I-SRL-NO"))
+		if remoteModel != "" && !strings.EqualFold(remoteModel, localModel) {
+			if curSerial != "" &&
+				((strings.TrimSpace(identity.SerialNumber) != "" && strings.EqualFold(curSerial, strings.TrimSpace(identity.SerialNumber))) ||
+					(strings.TrimSpace(persona.SerialNumber) != "" && strings.EqualFold(curSerial, strings.TrimSpace(persona.SerialNumber)))) {
+				del("X-Apple-I-SRL-NO")
+			}
+		} else if curSerial == "" {
 			set("X-Apple-I-SRL-NO", persona.SerialNumber)
 		}
-		if strings.TrimSpace(lookupHeader(headers, "X-Apple-I-TimeZone")) == "" && strings.TrimSpace(lookupHeader(headers, "X-Mme-Timezone")) == "" && persona.Route.Timezone != "" {
-			set("X-Apple-I-TimeZone", persona.Route.Timezone)
+		effectiveTZ := strings.TrimSpace(lookupHeader(headers, "X-Apple-I-TimeZone"))
+		if effectiveTZ == "" {
+			effectiveTZ = strings.TrimSpace(lookupHeader(headers, "X-Mme-Timezone"))
+		}
+		if effectiveTZ == "" && persona.Route.Timezone != "" {
+			effectiveTZ = persona.Route.Timezone
+			set("X-Apple-I-TimeZone", effectiveTZ)
+		}
+		if effectiveTZ != "" {
+			now := time.Now()
+			if s != nil && s.now != nil {
+				now = s.now()
+			}
+			if offset := applenative.TimezoneOffsetForIANA(effectiveTZ, now); offset != "" {
+				set("X-Apple-I-TimeZone-Offset", offset)
+			}
 		}
 		return headers
 	}
 	persona := applenative.ResolveDevicePersona(identity, headers)
 	return applenative.ApplyDevicePersonaHeaders(headers, persona)
+}
+
+func remoteClientInfoModel(clientInfo string) string {
+	trimmed := strings.TrimSpace(clientInfo)
+	if !strings.HasPrefix(trimmed, "<") {
+		return ""
+	}
+	end := strings.IndexByte(trimmed, '>')
+	if end <= 1 {
+		return ""
+	}
+	model := strings.TrimSpace(trimmed[1:end])
+	if model == "" || strings.ContainsAny(model, "<>; \t\r\n") {
+		return ""
+	}
+	return model
 }
 
 func lookupHeader(headers map[string]string, name string) string {
@@ -355,6 +407,18 @@ func lookupHeader(headers map[string]string, name string) string {
 		}
 	}
 	return ""
+}
+
+func normalizeSidecarProxyChain(proxy netproxy.Config) (string, string, error) {
+	proxyURL, err := netproxy.NormalizeURL(proxy.Endpoint)
+	if err != nil {
+		return "", "", ErrAccountUnavailable
+	}
+	upstreamURL, err := netproxy.NormalizeURL(proxy.Upstream)
+	if err != nil {
+		return "", "", ErrAccountUnavailable
+	}
+	return proxyURL, upstreamURL, nil
 }
 
 func (s *Service) accountSidecar(ctx context.Context, account domain.Account, identity domain.NativeDeviceSecrets) (*applenative.DeviceSidecarClient, error) {
@@ -369,14 +433,18 @@ func (s *Service) accountSidecar(ctx context.Context, account domain.Account, id
 	if requireProxy && strings.TrimSpace(proxy.Endpoint) == "" {
 		return nil, applenative.ErrSidecarProxyRequired
 	}
+	proxyURL, upstreamProxyURL, err := normalizeSidecarProxyChain(proxy)
+	if err != nil {
+		return nil, err
+	}
 	mac, err := s.persistentDeviceMAC(ctx, account.ID, identity)
 	if err != nil {
 		return nil, err
 	}
 	hwProfile := applenative.ResolveDeviceHardwareProfile(identity)
 	return client.WithDeviceOptions(applenative.SidecarDeviceOptions{
-		ProxyURL:         proxy.Endpoint,
-		UpstreamProxyURL: proxy.Upstream,
+		ProxyURL:         proxyURL,
+		UpstreamProxyURL: upstreamProxyURL,
 		UserAgent:        hwProfile.AKDUserAgent,
 		OSVersion:        hwProfile.OSVersion,
 		RequireProxy:     requireProxy,

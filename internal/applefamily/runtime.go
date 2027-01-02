@@ -3,6 +3,7 @@ package applefamily
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"sync"
 	"time"
 
@@ -35,6 +36,8 @@ type runtimeAccount struct {
 	planDirty             bool
 	seededPlanGeneration  uint64
 	seedingPlanGeneration uint64
+	seededWhileLocked     bool
+	seededRiskUpdatedAt   time.Time
 }
 
 type runtimeState struct {
@@ -289,8 +292,10 @@ func (s *Service) evictRuntimeAccount(ctx context.Context, accountID int64, life
 	} else {
 		err = s.withAccountLock(ctx, accountID, clearState)
 	}
-	s.waitAPSWorkerStopped(stoppedWorker)
 	if err != nil {
+		return err
+	}
+	if err := s.waitAPSWorkerStoppedContext(ctx, stoppedWorker); err != nil {
 		return err
 	}
 	if a != nil && a.done != nil {
@@ -502,6 +507,7 @@ var _ scheduledRuntimeRepository = (*store.Store)(nil)
 
 func (r *runtimeState) run() {
 	defer close(r.done)
+	r.spreadRenewalJobs()
 	unsubscribe := r.scheduler.SubscribeAccountJobs(r.jobWake)
 	defer unsubscribe()
 	renewDone := make(chan struct{})
@@ -561,6 +567,23 @@ func (r *runtimeState) run() {
 	}
 }
 
+func (r *runtimeState) spreadRenewalJobs() {
+	repo, ok := r.repo.(interface {
+		SpreadClusteredRuntimeJobs(context.Context, string, time.Duration, int, time.Duration) (int, error)
+	})
+	if !ok {
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.ctx, runtimeStoreTimeout)
+	defer cancel()
+	n, err := repo.SpreadClusteredRuntimeJobs(ctx, RuntimeJobNativeRenewal, 10*time.Minute, 3, 8*time.Minute)
+	if err != nil {
+		slog.WarnContext(ctx, "runtime_renewal_spread_failed")
+		return
+	}
+	slog.InfoContext(ctx, "runtime_renewal_spread", "rescheduled", n)
+}
+
 const (
 	runtimeDiscoveryInterval     = 30 * time.Second
 	runtimeIdleDiscoveryInterval = 10 * time.Minute
@@ -579,7 +602,12 @@ func (r *runtimeState) discoveryInterval(discovered int, ok bool) time.Duration 
 }
 
 func (r *runtimeState) discoveryLoop() {
+	nextSweep := r.now().Add(time.Hour)
 	for {
+		if now := r.now(); !now.Before(nextSweep) {
+			r.service.cleanupOrphanBreakers(r.ctx, now)
+			nextSweep = now.Add(time.Hour)
+		}
 		discovered, ok := r.discover()
 		timer := time.NewTimer(r.discoveryInterval(discovered, ok))
 		select {
@@ -595,6 +623,7 @@ func (r *runtimeState) discover() (int, bool) {
 	cleanupCtx, cleanupCancel := context.WithTimeout(r.ctx, runtimeStoreTimeout)
 	_ = r.repo.CleanupStaleAccountLeases(cleanupCtx, r.ownerID)
 	cleanupCancel()
+	r.syncCrossInstanceUnfreezes()
 	discovered := 0
 	if lister, ok := r.repo.(interface {
 		ListRuntimeDeviceAccountIDs(context.Context, int, int) ([]int64, error)
@@ -638,6 +667,57 @@ func (r *runtimeState) discover() (int, bool) {
 		}
 	}
 	return discovered, r.ctx.Err() == nil
+}
+
+func (r *runtimeState) syncCrossInstanceUnfreezes() {
+	if r == nil || r.service == nil || r.service.repo == nil {
+		return
+	}
+	reader, ok := r.service.repo.(interface {
+		ListHealthyAccountRiskUpdatedAt(context.Context, []int64) (map[int64]time.Time, error)
+	})
+	if !ok {
+		return
+	}
+	r.mu.Lock()
+	ids := make([]int64, 0, len(r.accounts))
+	for id, a := range r.accounts {
+		if a != nil && !a.draining && a.ctx.Err() == nil && a.seededPlanGeneration > 0 {
+			ids = append(ids, id)
+		}
+	}
+	r.mu.Unlock()
+	if len(ids) == 0 {
+		return
+	}
+	parentCtx := r.ctx
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(parentCtx, runtimeStoreTimeout)
+	defer cancel()
+	updatedMap, err := reader.ListHealthyAccountRiskUpdatedAt(ctx, ids)
+	if err != nil || len(updatedMap) == 0 {
+		return
+	}
+	woke := false
+	r.mu.Lock()
+	for id, updatedAt := range updatedMap {
+		a := r.accounts[id]
+		if a == nil || a.draining || a.ctx.Err() != nil {
+			continue
+		}
+		if !updatedAt.IsZero() && updatedAt.After(a.seededRiskUpdatedAt) {
+			a.planDirty = true
+			a.seededPlanGeneration = 0
+			a.seededWhileLocked = false
+			woke = true
+		}
+	}
+	r.mu.Unlock()
+	if woke {
+		r.wakeJobs()
+	}
 }
 
 func (r *runtimeState) acquire(ctx context.Context, id int64) {
@@ -996,6 +1076,9 @@ func (r *runtimeState) closeThenRelease(ctx context.Context, a *runtimeAccount, 
 	leaseCtx, cancel := context.WithTimeout(context.Background(), runtimeStoreTimeout)
 	defer cancel()
 	if err := r.repo.AcknowledgeAccountLease(leaseCtx, a.lease); err != nil {
+		if errors.Is(err, store.ErrAccountLeaseLost) {
+			return nil
+		}
 		return err
 	}
 	err := r.repo.ReleaseAccountLease(leaseCtx, a.lease)

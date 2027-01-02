@@ -37,8 +37,8 @@ func TestClearUnsupportedDeviceRiskStatesOnly(t *testing.T) {
 }
 
 func TestSchemaRevisionAppendsAccountRiskStates(t *testing.T) {
-	if got := ExpectedUnifiedSchemaRevision(); got != 40 {
-		t.Fatalf("expected 40 schema revisions, got %d", got)
+	if got := ExpectedUnifiedSchemaRevision(); got != 43 {
+		t.Fatalf("expected 43 schema revisions, got %d", got)
 	}
 	if orderedSchemaRevisions[34].Slug != "system_settings" {
 		t.Fatalf("expected revision 35 to stay system_settings, got %q", orderedSchemaRevisions[34].Slug)
@@ -57,6 +57,15 @@ func TestSchemaRevisionAppendsAccountRiskStates(t *testing.T) {
 	}
 	if orderedSchemaRevisions[39].Slug != "system_default_proxy_config" {
 		t.Fatalf("expected revision 40 to be system_default_proxy_config, got %q", orderedSchemaRevisions[39].Slug)
+	}
+	if orderedSchemaRevisions[40].Slug != "pool_members_account_id" {
+		t.Fatalf("expected revision 41 to be pool_members_account_id, got %q", orderedSchemaRevisions[40].Slug)
+	}
+	if orderedSchemaRevisions[41].Slug != "pool_members_sync_triggers_schema_safe" {
+		t.Fatalf("expected revision 42 to refresh schema-safe pool member triggers, got %q", orderedSchemaRevisions[41].Slug)
+	}
+	if orderedSchemaRevisions[42].Slug != "schema_runtime_guard_v1" {
+		t.Fatalf("expected revision 43 to be schema_runtime_guard_v1, got %q", orderedSchemaRevisions[42].Slug)
 	}
 }
 
@@ -77,6 +86,15 @@ func (c *stubConn) ExecContext(_ context.Context, query string, args []driver.Na
 	}
 	return c.execFn(query, args)
 }
+func (c *stubConn) CheckNamedValue(nv *driver.NamedValue) error {
+	switch nv.Value.(type) {
+	case []int64, []string:
+		return nil
+	default:
+		return driver.ErrSkip
+	}
+}
+
 func (c *stubConn) QueryContext(_ context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
 	if c.queryFn == nil {
 		return &stubRows{}, nil
@@ -206,8 +224,8 @@ func TestAccountRiskStateStoreCRUD(t *testing.T) {
 			}
 		} else if strings.Contains(query, "UPDATE account_risk_states") {
 			cleared = true
-			if len(args) != 3 || args[0].Value != domain.RiskStateHealthy || args[2].Value != int64(7) {
-				t.Fatalf("unexpected clear args: %+v", args)
+			if len(args) != 4 || args[0].Value != domain.RiskStateHealthy || args[3].Value != int64(7) || !strings.Contains(query, "INTERVAL '1 microsecond'") {
+				t.Fatalf("unexpected clear args/query: %+v query=%s", args, query)
 			}
 		}
 		return driver.RowsAffected(1), nil
@@ -317,11 +335,17 @@ func TestUnfreezeAccountAndResumeParkedWork(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var risk, jobs, aliases bool
+	var lockedAccount, risk, jobs, aliases bool
 	conn := &stubConn{
 		queryFn: func(query string, args []driver.NamedValue) (driver.Rows, error) {
 			switch {
+			case strings.Contains(query, "SELECT updated_at FROM accounts"):
+				lockedAccount = true
+				return &stubRows{cols: []string{"updated_at"}, data: [][]driver.Value{{timestamp(now)}}}, nil
 			case strings.Contains(query, "SELECT state, frozen_until"):
+				if !lockedAccount {
+					t.Fatal("account row must be locked before account_risk_states")
+				}
 				return &stubRows{cols: []string{"state", "frozen_until"}, data: [][]driver.Value{{domain.RiskStateFrozenRestricted, until}}}, nil
 			case strings.Contains(query, "SELECT planned_at_json"):
 				if args[1].Value != timestamp(until) {

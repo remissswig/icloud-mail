@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"math/rand/v2"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -99,6 +100,13 @@ const (
 	maxTrackedEgressPaceEntries       = 2048
 	maxConcurrentSensitiveOpEventLog  = 16
 
+	egressPersistDebounce        = 300 * time.Millisecond
+	egressPersistMaxDirtyKeys    = 4096
+	egressPersistMaxObservedKeys = 8192
+	egressPersistMaxConcurrency  = 4
+	egressPersistWriteTimeout    = 3 * time.Second
+	egressPersistIdleExitTimeout = 2 * time.Second
+
 	diagUnsupportedDeviceHTTP = "DELEGATE_HTTP_409_ICLOUD_UNSUPPORTED_DEVICE"
 	diagUnsupportedDeviceErr  = "DELEGATE_ERR_ICLOUD_UNSUPPORTED_DEVICE"
 )
@@ -136,9 +144,253 @@ type egressPaceRecord struct {
 	accountID int64
 }
 
-type egressPersistLock struct {
-	mu   sync.Mutex
-	refs int
+type pendingEgressPersist struct {
+	key           string
+	seq           uint64
+	stateJSON     string
+	openUntil     *time.Time
+	trippedByRisk bool
+	affectedCount int
+	shouldDelete  bool
+	updatedAt     time.Time
+	dueAt         time.Time
+}
+
+type egressPersistObserved struct {
+	openUntil     *time.Time
+	trippedByRisk bool
+	shouldDelete  bool
+}
+
+type egressBreakerPersister struct {
+	mu             sync.Mutex
+	dirty          map[string]pendingEgressPersist
+	lastObserved   map[string]egressPersistObserved
+	signalCh       chan struct{}
+	stopCh         chan struct{}
+	doneCh         chan struct{}
+	running        bool
+	stopped        bool
+	debounce       time.Duration
+	idleExit       time.Duration
+	maxConcurrency int
+	maxDirtyKeys   int
+}
+
+func newEgressBreakerPersister() *egressBreakerPersister {
+	return &egressBreakerPersister{
+		dirty:          make(map[string]pendingEgressPersist),
+		lastObserved:   make(map[string]egressPersistObserved),
+		signalCh:       make(chan struct{}, 1),
+		stopCh:         make(chan struct{}),
+		debounce:       egressPersistDebounce,
+		idleExit:       egressPersistIdleExitTimeout,
+		maxConcurrency: egressPersistMaxConcurrency,
+		maxDirtyKeys:   egressPersistMaxDirtyKeys,
+	}
+}
+
+func openUntilTransitioned(prev, next *time.Time) bool {
+	switch {
+	case prev == nil && next == nil:
+		return false
+	case prev == nil && next != nil:
+		return true
+	case prev != nil && next == nil:
+		return true
+	default:
+		return next.After(*prev)
+	}
+}
+
+func (p *egressBreakerPersister) debounceDurationLocked() time.Duration {
+	if p.debounce > 0 {
+		return p.debounce
+	}
+	return egressPersistDebounce
+}
+
+func (p *egressBreakerPersister) idleExitDurationLocked() time.Duration {
+	if p.idleExit > 0 {
+		return p.idleExit
+	}
+	return egressPersistIdleExitTimeout
+}
+
+func (p *egressBreakerPersister) maxConcurrencyLocked() int {
+	if p.maxConcurrency > 0 {
+		return p.maxConcurrency
+	}
+	return egressPersistMaxConcurrency
+}
+
+func (p *egressBreakerPersister) maxDirtyKeysLocked() int {
+	if p.maxDirtyKeys > 0 {
+		return p.maxDirtyKeys
+	}
+	return egressPersistMaxDirtyKeys
+}
+
+func (p *egressBreakerPersister) evictDirtyOverflowLocked() {
+	limit := p.maxDirtyKeysLocked()
+	if len(p.dirty) < limit {
+		return
+	}
+	// 优先淘汰非熔断/非删除的最早同态计数项，确保关键状态跃迁不丢失且内存有界。
+	var dropKey string
+	var dropDue time.Time
+	var fallbackKey string
+	var fallbackDue time.Time
+	for k, v := range p.dirty {
+		if fallbackKey == "" || v.dueAt.Before(fallbackDue) {
+			fallbackKey = k
+			fallbackDue = v.dueAt
+		}
+		if !v.shouldDelete && v.openUntil == nil && !v.trippedByRisk {
+			if dropKey == "" || v.dueAt.Before(dropDue) {
+				dropKey = k
+				dropDue = v.dueAt
+			}
+		}
+	}
+	if dropKey != "" {
+		delete(p.dirty, dropKey)
+		return
+	}
+	if fallbackKey != "" {
+		delete(p.dirty, fallbackKey)
+	}
+}
+
+func (p *egressBreakerPersister) pruneObservedLocked() {
+	limit := max(p.maxDirtyKeysLocked()*2, egressPersistMaxObservedKeys)
+	if len(p.lastObserved) <= limit {
+		return
+	}
+	for k := range p.lastObserved {
+		if _, inDirty := p.dirty[k]; !inDirty {
+			delete(p.lastObserved, k)
+			if len(p.lastObserved) <= limit {
+				return
+			}
+		}
+	}
+}
+
+func (p *egressBreakerPersister) enqueue(item pendingEgressPersist, startFlusher func()) {
+	realNow := time.Now()
+	p.mu.Lock()
+	if p.stopped {
+		p.mu.Unlock()
+		return
+	}
+	if existing, exists := p.dirty[item.key]; exists && item.seq < existing.seq {
+		p.mu.Unlock()
+		return
+	}
+	prev, seen := p.lastObserved[item.key]
+	transition := !seen ||
+		item.shouldDelete ||
+		prev.shouldDelete != item.shouldDelete ||
+		prev.trippedByRisk != item.trippedByRisk ||
+		openUntilTransitioned(prev.openUntil, item.openUntil)
+
+	if transition {
+		item.dueAt = realNow
+	} else {
+		item.dueAt = realNow.Add(p.debounceDurationLocked())
+	}
+	if existing, exists := p.dirty[item.key]; exists && existing.dueAt.Before(item.dueAt) {
+		item.dueAt = existing.dueAt
+	}
+	if _, exists := p.dirty[item.key]; !exists {
+		p.evictDirtyOverflowLocked()
+	}
+	p.dirty[item.key] = item
+	p.lastObserved[item.key] = egressPersistObserved{
+		openUntil:     item.openUntil,
+		trippedByRisk: item.trippedByRisk,
+		shouldDelete:  item.shouldDelete,
+	}
+	p.pruneObservedLocked()
+
+	needStart := !p.running
+	if needStart {
+		p.running = true
+		p.doneCh = make(chan struct{})
+	}
+	p.mu.Unlock()
+
+	if needStart {
+		go startFlusher()
+	}
+	select {
+	case p.signalCh <- struct{}{}:
+	default:
+	}
+}
+
+func (p *egressBreakerPersister) nextWork(now time.Time) (batch []pendingEgressPersist, nextDue time.Time, stopped bool, idleExit time.Duration, maxConc int) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	maxConc = p.maxConcurrencyLocked()
+	idleExit = p.idleExitDurationLocked()
+	stopped = p.stopped
+	for k, item := range p.dirty {
+		if !item.dueAt.After(now) {
+			batch = append(batch, item)
+			delete(p.dirty, k)
+		} else if nextDue.IsZero() || item.dueAt.Before(nextDue) {
+			nextDue = item.dueAt
+		}
+	}
+	return batch, nextDue, stopped, idleExit, maxConc
+}
+
+func (p *egressBreakerPersister) tryExitIdle() (chan struct{}, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if len(p.dirty) > 0 && !p.stopped {
+		return nil, false
+	}
+	done := p.doneCh
+	p.doneCh = nil
+	p.running = false
+	return done, true
+}
+
+func (p *egressBreakerPersister) drainAllAndStopRunning() (remaining []pendingEgressPersist, maxConc int, done chan struct{}) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	maxConc = p.maxConcurrencyLocked()
+	if len(p.dirty) > 0 {
+		remaining = make([]pendingEgressPersist, 0, len(p.dirty))
+		for k, item := range p.dirty {
+			remaining = append(remaining, item)
+			delete(p.dirty, k)
+		}
+	}
+	done = p.doneCh
+	p.doneCh = nil
+	p.running = false
+	return remaining, maxConc, done
+}
+
+func (p *egressBreakerPersister) stopAndWait() {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	if !p.stopped {
+		p.stopped = true
+		close(p.stopCh)
+	}
+	done := p.doneCh
+	running := p.running
+	p.mu.Unlock()
+	if running && done != nil {
+		<-done
+	}
 }
 
 type AntiBanOverview struct {
@@ -183,6 +435,8 @@ type antiBanEventRepository interface {
 }
 
 type antiBanGuardState struct {
+	backgroundWG             sync.WaitGroup
+	backgroundStopped        bool
 	graphCache               antiBanReadCache[antiBanGraphSnapshot]
 	overviewCache            antiBanReadCache[AntiBanOverview]
 	policyVersion            uint64
@@ -207,7 +461,9 @@ type antiBanGuardState struct {
 	breakerPersistBound      bool
 	breakerRestored          bool
 	unsupportedDeviceCleaned bool
-	breakerPersistLocks      map[string]*egressPersistLock
+	lockedReconciled         bool
+	onAccountLocked          func(int64)
+	breakerPersister         *egressBreakerPersister
 	sensitiveOpEventSem      chan struct{}
 	reprovisionBound         bool
 	reprovisionMu            sync.Mutex
@@ -227,6 +483,44 @@ func (s *Service) clock() time.Time {
 	return time.Now().UTC()
 }
 
+func (s *Service) isServiceClosed() bool {
+	if s == nil {
+		return true
+	}
+	s.lifecycle.RLock()
+	closed := s.closed
+	s.lifecycle.RUnlock()
+	return closed
+}
+
+// Register before launching: Close drains these tasks after releasing the
+// lifecycle write lock, so APS responses may still acquire lifecycle permits.
+func (s *Service) startGuardTask(fn func()) bool {
+	s.antiBan.mu.Lock()
+	defer s.antiBan.mu.Unlock()
+	if s.antiBan.backgroundStopped {
+		return false
+	}
+	s.antiBan.backgroundWG.Add(1)
+	go func() {
+		defer s.antiBan.backgroundWG.Done()
+		fn()
+	}()
+	return true
+}
+
+func (s *Service) stopEgressBreakerPersister() {
+	if s == nil {
+		return
+	}
+	s.antiBan.mu.Lock()
+	s.antiBan.backgroundStopped = true
+	p := s.antiBan.breakerPersister
+	s.antiBan.mu.Unlock()
+	s.antiBan.backgroundWG.Wait()
+	p.stopAndWait()
+}
+
 func (s *Service) attachEgressBreakerPersistence() {
 	if s == nil || s.breaker == nil || s.repo == nil {
 		return
@@ -241,10 +535,176 @@ func (s *Service) attachEgressBreakerPersistence() {
 		return
 	}
 	s.antiBan.breakerPersistBound = true
+	if s.antiBan.breakerPersister == nil {
+		s.antiBan.breakerPersister = newEgressBreakerPersister()
+	}
+	persister := s.antiBan.breakerPersister
 	s.antiBan.mu.Unlock()
 
 	breaker := s.breaker
+	breaker.persistMu.Lock()
+	breaker.persister = persister
+	breaker.persistMu.Unlock()
+	writeItem := func(item pendingEgressPersist) {
+		breaker.persistMu.RLock()
+		defer breaker.persistMu.RUnlock()
+		if !breaker.isLatestPersistSequence(item.key, item.seq) {
+			return
+		}
+		writeCtx, cancel := context.WithTimeout(context.Background(), egressPersistWriteTimeout)
+		defer cancel()
+		if item.shouldDelete {
+			if err := repo.DeleteEgressBreakerState(writeCtx, item.key); err != nil {
+				slog.WarnContext(writeCtx, "egress_breaker_state_delete_failed",
+					slog.String("egress_key", item.key),
+					slog.String("error", err.Error()))
+				return
+			}
+			persister.mu.Lock()
+			if _, stillDirty := persister.dirty[item.key]; !stillDirty {
+				if obs, ok := persister.lastObserved[item.key]; ok && obs.shouldDelete {
+					delete(persister.lastObserved, item.key)
+				}
+			}
+			persister.mu.Unlock()
+			return
+		}
+		if err := repo.SaveEgressBreakerState(writeCtx, domain.EgressBreakerPersistedState{
+			EgressKey:            item.key,
+			StateJSON:            item.stateJSON,
+			OpenUntil:            item.openUntil,
+			TrippedByRisk:        item.trippedByRisk,
+			AffectedAccountCount: item.affectedCount,
+			UpdatedAt:            item.updatedAt,
+		}); err != nil {
+			slog.WarnContext(writeCtx, "egress_breaker_state_save_failed",
+				slog.String("egress_key", item.key),
+				slog.String("error", err.Error()))
+		}
+	}
+
+	flushBatch := func(batch []pendingEgressPersist, maxConc int) {
+		if len(batch) == 0 {
+			return
+		}
+		if len(batch) == 1 || maxConc <= 1 {
+			for _, item := range batch {
+				writeItem(item)
+			}
+			return
+		}
+		workers := min(len(batch), maxConc)
+		jobs := make(chan pendingEgressPersist, len(batch))
+		for _, item := range batch {
+			jobs <- item
+		}
+		close(jobs)
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for i := 0; i < workers; i++ {
+			go func() {
+				defer wg.Done()
+				for item := range jobs {
+					writeItem(item)
+				}
+			}()
+		}
+		wg.Wait()
+	}
+
+	runFlusher := func() {
+		var exitDone chan struct{}
+		defer func() {
+			if exitDone != nil {
+				close(exitDone)
+				return
+			}
+			persister.mu.Lock()
+			done := persister.doneCh
+			persister.doneCh = nil
+			persister.running = false
+			persister.mu.Unlock()
+			if done != nil {
+				close(done)
+			}
+		}()
+
+		var timer *time.Timer
+		stopTimer := func() {
+			if timer == nil {
+				return
+			}
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+		}
+		defer stopTimer()
+
+		for {
+			batch, nextDue, stopped, idleExit, maxConc := persister.nextWork(time.Now())
+			if len(batch) > 0 {
+				flushBatch(batch, maxConc)
+				continue
+			}
+
+			if stopped {
+				remaining, conc, done := persister.drainAllAndStopRunning()
+				flushBatch(remaining, conc)
+				exitDone = done
+				return
+			}
+
+			var waitDur time.Duration
+			isIdleWait := false
+			if !nextDue.IsZero() {
+				waitDur = time.Until(nextDue)
+				if waitDur <= 0 {
+					continue
+				}
+			} else {
+				if s.isServiceClosed() {
+					if done, ok := persister.tryExitIdle(); ok {
+						exitDone = done
+						return
+					}
+					continue
+				}
+				isIdleWait = true
+				waitDur = idleExit
+			}
+
+			if timer == nil {
+				timer = time.NewTimer(waitDur)
+			} else {
+				stopTimer()
+				timer.Reset(waitDur)
+			}
+
+			select {
+			case <-persister.signalCh:
+			case <-persister.stopCh:
+				// 退出前尽力把已入队的最新状态刷净一次，不丢失最终一致状态。
+				remaining, conc, done := persister.drainAllAndStopRunning()
+				flushBatch(remaining, conc)
+				exitDone = done
+				return
+			case <-timer.C:
+				if isIdleWait {
+					if done, ok := persister.tryExitIdle(); ok {
+						exitDone = done
+						return
+					}
+				}
+			}
+		}
+	}
+
 	breaker.SetOnSequencedStateChange(func(_ context.Context, key string, seq uint64, stateJSON string, openUntil *time.Time, trippedByRisk bool, affectedCount int) {
+		breaker.persistMu.RLock()
+		defer breaker.persistMu.RUnlock()
 		if !breaker.isLatestPersistSequence(key, seq) {
 			return
 		}
@@ -256,57 +716,16 @@ func (s *Service) attachEgressBreakerPersistence() {
 		updatedAt := s.clock()
 		shouldDelete := isEmptyPersistedEgressState(stateJSON, openCopy, trippedByRisk, affectedCount)
 
-		s.antiBan.mu.Lock()
-		if s.antiBan.breakerPersistLocks == nil {
-			s.antiBan.breakerPersistLocks = make(map[string]*egressPersistLock)
-		}
-		keyMu := s.antiBan.breakerPersistLocks[key]
-		if keyMu == nil {
-			keyMu = &egressPersistLock{}
-			s.antiBan.breakerPersistLocks[key] = keyMu
-		}
-		keyMu.refs++
-		s.antiBan.mu.Unlock()
-
-		// 非阻塞异步落库并带独立超时，绝不阻塞主请求路径。
-		go func() {
-			keyMu.mu.Lock()
-			defer func() {
-				keyMu.mu.Unlock()
-				s.antiBan.mu.Lock()
-				keyMu.refs--
-				if keyMu.refs == 0 {
-					delete(s.antiBan.breakerPersistLocks, key)
-				}
-				s.antiBan.mu.Unlock()
-			}()
-			if !breaker.isLatestPersistSequence(key, seq) {
-				return
-			}
-
-			writeCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-			defer cancel()
-			if shouldDelete {
-				if err := repo.DeleteEgressBreakerState(writeCtx, key); err != nil {
-					slog.WarnContext(writeCtx, "egress_breaker_state_delete_failed",
-						slog.String("egress_key", key),
-						slog.String("error", err.Error()))
-				}
-				return
-			}
-			if err := repo.SaveEgressBreakerState(writeCtx, domain.EgressBreakerPersistedState{
-				EgressKey:            key,
-				StateJSON:            stateJSON,
-				OpenUntil:            openCopy,
-				TrippedByRisk:        trippedByRisk,
-				AffectedAccountCount: affectedCount,
-				UpdatedAt:            updatedAt,
-			}); err != nil {
-				slog.WarnContext(writeCtx, "egress_breaker_state_save_failed",
-					slog.String("egress_key", key),
-					slog.String("error", err.Error()))
-			}
-		}()
+		persister.enqueue(pendingEgressPersist{
+			key:           key,
+			seq:           seq,
+			stateJSON:     stateJSON,
+			openUntil:     openCopy,
+			trippedByRisk: trippedByRisk,
+			affectedCount: affectedCount,
+			shouldDelete:  shouldDelete,
+			updatedAt:     updatedAt,
+		}, runFlusher)
 	})
 }
 
@@ -328,6 +747,24 @@ func isEmptyPersistedEgressState(stateJSON string, openUntil *time.Time, tripped
 		len(st.Failures) == 0 && len(st.RiskEvents) == 0 && len(st.RateEvents) == 0
 }
 
+const breakerRiskRetention = 7 * 24 * time.Hour
+
+func (s *Service) cleanupOrphanBreakers(ctx context.Context, now time.Time) {
+	repo, ok := s.repo.(interface {
+		DeleteOrphanAccountEgressBreakerStates(context.Context, time.Time, time.Duration) (int64, error)
+	})
+	if !ok {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, egressPersistWriteTimeout)
+	defer cancel()
+	if count, err := repo.DeleteOrphanAccountEgressBreakerStates(ctx, now, breakerRiskRetention); err != nil {
+		slog.WarnContext(ctx, "egress_breaker_orphan_cleanup_failed")
+	} else if count > 0 {
+		s.invalidateAntiBanReads()
+	}
+}
+
 // RestoreEgressBreakerStates 从持久化存储恢复活跃出口熔断态与级联窗口，并确保变更写回回调已绑定。
 func (s *Service) RestoreEgressBreakerStates(ctx context.Context) (int, error) {
 	if s == nil || s.repo == nil {
@@ -337,6 +774,8 @@ func (s *Service) RestoreEgressBreakerStates(ctx context.Context) (int, error) {
 		ctx = context.Background()
 	}
 	s.clearLegacyUnsupportedDeviceRiskStatesOnce(ctx)
+	now := s.clock()
+	s.cleanupOrphanBreakers(ctx, now)
 	familyErr := s.restoreFamilyRiskObservations(ctx)
 	if s.breaker == nil {
 		return 0, familyErr
@@ -353,6 +792,10 @@ func (s *Service) RestoreEgressBreakerStates(ctx context.Context) (int, error) {
 	}
 	records := make([]EgressPersistedRecord, 0, len(rows))
 	for _, row := range rows {
+		if row.OpenUntil != nil && !row.OpenUntil.After(now) ||
+			row.OpenUntil == nil && !row.UpdatedAt.IsZero() && !row.UpdatedAt.After(now.Add(-breakerRiskRetention)) {
+			continue
+		}
 		records = append(records, EgressPersistedRecord{
 			EgressKey:     row.EgressKey,
 			StateJSON:     row.StateJSON,
@@ -557,6 +1000,61 @@ func (s *Service) clearLegacyUnsupportedDeviceRiskStatesOnce(ctx context.Context
 	}
 }
 
+func (s *Service) SetAccountLockedHook(hook func(int64)) {
+	s.antiBan.mu.Lock()
+	defer s.antiBan.mu.Unlock()
+	s.antiBan.onAccountLocked = hook
+}
+
+func (s *Service) evictLockedAccount(id int64) {
+	worker := s.detachAPSWorker(id, true)
+	s.removeChallenge(id)
+	s.cancelMemberAdds(id)
+	s.antiBan.mu.Lock()
+	hook := s.antiBan.onAccountLocked
+	s.antiBan.mu.Unlock()
+	// The reporting goroutine may itself own the APS worker or an account lock.
+	if hook != nil {
+		s.startGuardTask(func() { hook(id) })
+	}
+	if worker != nil {
+		s.startGuardTask(func() { s.waitAPSWorkerStopped(worker) })
+	}
+}
+
+func (s *Service) ReconcileLockedAccounts(ctx context.Context) error {
+	return s.reconcileLockedAccountSessionsOnce(ctx)
+}
+
+func (s *Service) reconcileLockedAccountSessionsOnce(ctx context.Context) error {
+	repo, ok := s.repo.(interface {
+		ReconcileLockedAccountSessions(context.Context) ([]int64, error)
+	})
+	if !ok {
+		return nil
+	}
+	s.antiBan.mu.Lock()
+	if s.antiBan.lockedReconciled {
+		s.antiBan.mu.Unlock()
+		return nil
+	}
+	s.antiBan.lockedReconciled = true
+	s.antiBan.mu.Unlock()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	ids, err := repo.ReconcileLockedAccountSessions(ctx)
+	for _, id := range ids {
+		s.evictLockedAccount(id)
+	}
+	if err != nil {
+		s.antiBan.mu.Lock()
+		s.antiBan.lockedReconciled = false
+		s.antiBan.mu.Unlock()
+	}
+	return err
+}
+
 func (s *Service) ensureAntiBanPersistenceWired(ctx context.Context) {
 	if s == nil {
 		return
@@ -564,6 +1062,9 @@ func (s *Service) ensureAntiBanPersistenceWired(ctx context.Context) {
 	s.attachEgressBreakerPersistence()
 	s.attachReprovisionPersistence()
 	s.clearLegacyUnsupportedDeviceRiskStatesOnce(ctx)
+	if err := s.reconcileLockedAccountSessionsOnce(ctx); err != nil {
+		slog.WarnContext(ctx, "locked account reconciliation failed", "error", err)
+	}
 
 	s.antiBan.mu.Lock()
 	alreadyRestored := s.antiBan.breakerRestored
@@ -693,6 +1194,22 @@ func (s *Service) IsPanicStopActive(ctx context.Context) bool {
 	return s.AntiBanPolicy(ctx).PanicStop
 }
 
+func (s *Service) IsAccountLocked(ctx context.Context, id int64) bool {
+	state, err := s.AccountRiskState(ctx, id)
+	return err != nil || state.State == domain.RiskStateFrozenLocked
+}
+
+func (s *Service) RecordAccountLocked(ctx context.Context, id int64, err error) {
+	if !isAccountLockError(err) {
+		return
+	}
+	account, getErr := s.repo.GetAccount(ctx, id)
+	if getErr != nil {
+		account = domain.Account{ID: id}
+	}
+	s.RecordAccountRiskOutcome(ctx, account, "", err)
+}
+
 func (s *Service) IsAccountRiskFrozen(ctx context.Context, accountID int64) bool {
 	state, err := s.AccountRiskState(ctx, accountID)
 	if err != nil {
@@ -718,11 +1235,15 @@ func (s *Service) AccountRiskState(ctx context.Context, accountID int64) (domain
 	return domain.AccountRiskState{}, nil
 }
 
-type accountRiskPausedError struct{ resumeAt time.Time }
+type accountRiskPausedError struct {
+	resumeAt time.Time
+	locked   bool
+}
 
 func (e accountRiskPausedError) Error() string                  { return ErrAccountRiskFrozen.Error() }
 func (e accountRiskPausedError) Unwrap() error                  { return ErrAccountRiskFrozen }
 func (e accountRiskPausedError) AccountRiskResumeAt() time.Time { return e.resumeAt }
+func (e accountRiskPausedError) IsAccountLocked() bool          { return e.locked }
 
 func (s *Service) accountRiskPause(ctx context.Context, id int64) error {
 	state, err := s.AccountRiskState(ctx, id)
@@ -733,7 +1254,10 @@ func (s *Service) accountRiskPause(ctx context.Context, id int64) error {
 		return nil
 	}
 	if state.IsFrozen(s.clock()) {
-		return accountRiskPausedError{store.AccountRiskResumeAt(state)}
+		return accountRiskPausedError{
+			resumeAt: store.AccountRiskResumeAt(state),
+			locked:   state.State == domain.RiskStateFrozenLocked,
+		}
 	}
 	return nil
 }
@@ -748,6 +1272,16 @@ func (s *Service) IsAccountEgressOpen(account domain.Account) bool {
 	}
 	identity.AccountID = account.ID
 	return s.breaker.IsOpen(identity)
+}
+
+// EgressBreakerRouteState returns the shared egress breaker state ("open",
+// "half_open", or "closed") and retry-after hint for a canonical egress key
+// ("direct" or "egress:<sha256>").
+func (s *Service) EgressBreakerRouteState(egressKey string) (string, time.Duration) {
+	if s == nil || s.breaker == nil {
+		return "closed", 0
+	}
+	return s.breaker.RouteState(egressKey)
 }
 
 func (s *Service) accountHasAuthoritativeRegionBinding(ctx context.Context, accountID int64) bool {
@@ -1080,14 +1614,16 @@ func (s *Service) recordSensitiveEvent(ctx context.Context, accountID int64, kin
 	select {
 	case sem <- struct{}{}:
 		event := domain.AccountAntiBanEvent{AccountID: accountID, Kind: kind, Reason: reason, EgressKey: egressFP, CreatedAt: s.clock()}
-		go func() {
+		if !s.startGuardTask(func() {
 			defer func() { <-sem }()
 			writeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 			defer cancel()
 			if err := repo.RecordAccountAntiBanEvent(writeCtx, event); err != nil {
 				slog.WarnContext(writeCtx, "antiban_sensitive_op_event_failed", "account_id", accountID, "kind", kind, "error", err)
 			}
-		}()
+		}) {
+			<-sem
+		}
 	default:
 		slog.DebugContext(ctx, "antiban_sensitive_op_event_skipped_busy", "account_id", accountID, "kind", kind)
 	}
@@ -1239,7 +1775,9 @@ func (s *Service) RecordAccountRiskOutcome(ctx context.Context, account domain.A
 			return
 		}
 		if guard.recorded.CompareAndSwap(false, true) {
-			s.recordAccountRiskState(ctx, account, region, err, false)
+			// Only a nested permit has already observed the breaker outcome.
+			jobGuard, _ := ctx.Value(runtimeRiskGuardKey{}).(*egressRiskGuard)
+			s.recordAccountRiskState(ctx, account, region, err, guard == jobGuard)
 		}
 		return
 	}
@@ -1316,6 +1854,12 @@ func (s *Service) recordAccountRiskState(ctx context.Context, account domain.Acc
 	if !matched {
 		return
 	}
+	if jobGuard, _ := ctx.Value(runtimeRiskGuardKey{}).(*egressRiskGuard); jobGuard != nil {
+		// The permit callback claims its own guard before reaching this point.
+		if local, _ := egressRiskGuardFromContext(ctx); local != jobGuard && !jobGuard.recorded.CompareAndSwap(false, true) {
+			return
+		}
+	}
 	defer s.invalidateAntiBanReads()
 
 	if recordBreaker && triggerEgress && s.breaker != nil && idErr == nil {
@@ -1324,12 +1868,28 @@ func (s *Service) recordAccountRiskState(ctx context.Context, account domain.Acc
 
 	if account.ID > 0 {
 		if repo, ok := s.repo.(antiBanRepository); ok {
-			if saveErr := repo.UpsertAccountRiskState(ctx, riskState); saveErr != nil {
+			var saveErr error
+			locked := riskState.State == domain.RiskStateFrozenLocked
+			if writer, ok := s.repo.(interface {
+				LockAccountAndSyncSessions(context.Context, domain.AccountRiskState) (bool, error)
+			}); ok && locked {
+				saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+				locked, saveErr = writer.LockAccountAndSyncSessions(saveCtx, riskState)
+				cancel()
+				if saveErr == nil && !locked {
+					return
+				}
+			} else {
+				saveErr = repo.UpsertAccountRiskState(ctx, riskState)
+			}
+			if saveErr != nil {
 				slog.ErrorContext(ctx, "antiban risk state persist failed",
 					slog.Int64("account_id", account.ID),
 					slog.String("state", riskState.State),
 					slog.String("reason_code", riskState.ReasonCode),
 					slog.String("error", saveErr.Error()))
+			} else if locked {
+				s.evictLockedAccount(account.ID)
 			} else if saved, readErr := repo.GetAccountRiskState(ctx, account.ID); readErr == nil {
 				riskState = saved
 			}
@@ -1352,8 +1912,44 @@ func (s *Service) recordAccountRiskState(ctx context.Context, account domain.Acc
 	slog.ErrorContext(ctx, "antiban risk event recorded", attrs...)
 
 	if account.ID > 0 && (riskState.State == domain.RiskStateFrozenLocked || riskState.State == domain.RiskStateFrozenRestricted) {
+		s.auditRiskFreeze(account.ID, riskState, egressFP, region, now)
 		s.notifyFamilyRiskObservation(ctx, account, riskState, now)
 	}
+}
+
+func (s *Service) auditRiskFreeze(id int64, state domain.AccountRiskState, fingerprint, region string, now time.Time) {
+	repo, ok := s.repo.(interface {
+		CreateAuditLog(context.Context, domain.AuditLog) (domain.AuditLog, error)
+	})
+	if !ok {
+		return
+	}
+	// Never copy free-form upstream diagnostics or persisted account labels.
+	code := state.ReasonCode
+	switch code {
+	case "APPLE_ACCOUNT_LOCKED", "APPLE_SIGNIN_RESTRICTED", "APPLE_RISK_BLOCKED":
+	default:
+		code = "APPLE_RISK_EVENT"
+	}
+	region = strings.TrimSpace(region)
+	if len(region) > 8 || strings.ContainsFunc(region, func(r rune) bool {
+		return !(r >= 'A' && r <= 'Z' || r >= 'a' && r <= 'z' || r == '-')
+	}) {
+		region = ""
+	}
+	detail, _ := json.Marshal(map[string]any{
+		"reason_code": code, "reason_detail": state.State, "egress_fingerprint": fingerprint,
+		"region": region, "risk_score": state.RiskScore, "auto_disabled": state.AutoDisabled,
+	})
+	entry := domain.AuditLog{Username: "device-runtime", Action: "antiban_risk_freeze", ResourceType: "account",
+		ResourceID: strconv.FormatInt(id, 10), Result: state.State, Detail: string(detail), CreatedAt: now}
+	s.startGuardTask(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		if _, err := repo.CreateAuditLog(ctx, entry); err != nil {
+			slog.WarnContext(ctx, "antiban_risk_freeze_audit_failed", "account_id", id)
+		}
+	})
 }
 
 func (s *Service) notifyFamilyRiskObservation(ctx context.Context, account domain.Account, riskState domain.AccountRiskState, now time.Time) {
@@ -1486,6 +2082,7 @@ func (s *Service) UnfreezeAccountRisk(ctx context.Context, accountID int64) erro
 		}
 	}
 	s.invalidateAntiBanReads()
+	s.notifyRuntimePlanChanged(accountID)
 	s.antiBan.mu.Lock()
 	wake := s.antiBan.accountRiskWake
 	s.antiBan.mu.Unlock()

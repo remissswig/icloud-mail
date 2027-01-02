@@ -227,23 +227,34 @@ func TestStoreSession_UnifiedUA_DynamicAttempt_StopOnEmptyOrWAF_AndJitterBackoff
 		}
 	})
 
-	t.Run("empty body or HTML 403/WAF immediately stops retry", func(t *testing.T) {
+	t.Run("origin_and_edge_shield_retry_bounds", func(t *testing.T) {
 		cases := []struct {
-			name   string
-			status int
-			ct     string
-			body   string
+			name      string
+			status    int
+			ct        string
+			header    http.Header
+			body      string
+			wantCalls int32
 		}{
-			{"empty 503", http.StatusServiceUnavailable, "text/plain", ""},
-			{"html 403", http.StatusForbidden, "text/html", "<html><body>Access Denied</body></html>"},
-			{"empty 403", http.StatusForbidden, "", ""},
-			{"waf html 503", http.StatusServiceUnavailable, "text/html", "<!DOCTYPE html><html>Cloudflare</html>"},
+			{"origin 503 stops immediately", http.StatusServiceUnavailable, "text/plain", http.Header{"Apple-Originating-System": {"MZFinance"}}, "", 1},
+			{"origin 403 stops immediately", http.StatusForbidden, "text/html", http.Header{"X-Responding-Instance": {"pod42"}}, "<html><body>Access Denied</body></html>", 1},
+			{"json 403 stops immediately", http.StatusForbidden, "application/json", http.Header{}, `{"error":"denied"}`, 1},
+			{"gateway 502 stops immediately", http.StatusBadGateway, "text/plain", http.Header{}, "", 1},
+			{"gateway 504 stops immediately", http.StatusGatewayTimeout, "text/plain", http.Header{}, "", 1},
+			{"pure edge empty 503 capped at max sends", http.StatusServiceUnavailable, "text/plain", http.Header{}, "", storeAuthMaxSends},
+			{"pure edge html 403 capped at max sends", http.StatusForbidden, "text/html", http.Header{}, "<html><body>Access Denied</body></html>", storeAuthMaxSends},
+			{"pure edge waf html 503 capped at max sends", http.StatusServiceUnavailable, "text/html", http.Header{}, "<!DOCTYPE html><html>Cloudflare</html>", storeAuthMaxSends},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
 				var calls atomic.Int32
 				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					calls.Add(1)
+					for k, vals := range tc.header {
+						for _, v := range vals {
+							w.Header().Add(k, v)
+						}
+					}
 					if tc.ct != "" {
 						w.Header().Set("Content-Type", tc.ct)
 					}
@@ -254,6 +265,7 @@ func TestStoreSession_UnifiedUA_DynamicAttempt_StopOnEmptyOrWAF_AndJitterBackoff
 				client := NewStoreClient(familyTestTransport{server: srv, base: srv.Client().Transport}, 5*time.Second)
 				client.MaxRetryAttempts = 4
 				client.retryBackoff = func(int) time.Duration { return 0 }
+				client.edgeShieldBackoff = func(int) time.Duration { return 0 }
 				client.sapBag = &StoreSAPBag{AuthEndpoint: storeLoginURL, SetupURL: "https://buy.itunes.apple.com/setup", CertificateURL: "https://buy.itunes.apple.com/cert", Version: 200}
 				client.sapBagGUID = "001122334455"
 				client.SAPSigner = func(context.Context, string, StoreSAPBag, []byte) (string, error) {
@@ -263,8 +275,8 @@ func TestStoreSession_UnifiedUA_DynamicAttempt_StopOnEmptyOrWAF_AndJitterBackoff
 				if err == nil {
 					t.Fatal("expected error")
 				}
-				if got := calls.Load(); got != 1 {
-					t.Fatalf("expected immediate stop (1 call), got %d", got)
+				if got := calls.Load(); got != tc.wantCalls {
+					t.Fatalf("got %d calls, want %d", got, tc.wantCalls)
 				}
 			})
 		}
@@ -457,6 +469,13 @@ func TestSidecarDeviceOptions_ForwardsOptionalFields(t *testing.T) {
 			writeJSON(t, w, http.StatusOK, map[string]any{
 				"signature_b64": base64.StdEncoding.EncodeToString([]byte("0123456789abcdef")),
 			})
+		case strings.HasSuffix(r.URL.Path, "/store/http"):
+			writeJSON(t, w, http.StatusOK, map[string]any{
+				"status":   http.StatusOK,
+				"proto":    "HTTP/1.1",
+				"headers":  map[string][]string{"Content-Type": {"text/plain"}},
+				"body_b64": base64.StdEncoding.EncodeToString([]byte("ok")),
+			})
 		default:
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte(`{}`))
@@ -488,6 +507,15 @@ func TestSidecarDeviceOptions_ForwardsOptionalFields(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("SignStoreSAP failed: %v", err)
 	}
+	storeReq, err := http.NewRequestWithContext(context.Background(), http.MethodGet, "https://buy.itunes.apple.com/WebObjects/MZFinance.woa/wa/authenticate", nil)
+	if err != nil {
+		t.Fatalf("new store request: %v", err)
+	}
+	storeResp, err := client.StoreHTTPTransport("", 5*time.Second).RoundTrip(storeReq)
+	if err != nil {
+		t.Fatalf("StoreHTTPTransport RoundTrip failed: %v", err)
+	}
+	_ = storeResp.Body.Close()
 
 	// Without optional fields populated -> omitempty preserved.
 	legacyClient := base.WithDeviceOptions(SidecarDeviceOptions{
@@ -498,8 +526,8 @@ func TestSidecarDeviceOptions_ForwardsOptionalFields(t *testing.T) {
 		t.Fatalf("legacy GetHeaders failed: %v", err)
 	}
 
-	if len(seenBodies) != 3 {
-		t.Fatalf("expected 3 sidecar requests, got %d", len(seenBodies))
+	if len(seenBodies) != 4 {
+		t.Fatalf("expected 4 sidecar requests, got %d", len(seenBodies))
 	}
 	if seenBodies[0]["upstream_proxy_url"] != "http://10.0.0.2:8080" ||
 		seenBodies[0]["user_agent"] != "akd/1.0 CFNetwork/1568.300.101 Darwin/24.2.0" ||
@@ -513,9 +541,16 @@ func TestSidecarDeviceOptions_ForwardsOptionalFields(t *testing.T) {
 	if ua, exists := seenBodies[1]["user_agent"]; exists {
 		t.Fatalf("sap-sign request must not inherit akd/1.0 user_agent from deviceOptions: %v", ua)
 	}
+	if seenBodies[2]["upstream_proxy_url"] != "http://10.0.0.2:8080" ||
+		seenBodies[2]["os_version"] != "15.2" {
+		t.Fatalf("store/http request missing forwarded non-UA options: %v", seenBodies[2])
+	}
+	if ua, exists := seenBodies[2]["user_agent"]; exists {
+		t.Fatalf("store/http request must not inherit akd/1.0 user_agent from deviceOptions: %v", ua)
+	}
 	for _, key := range []string{"upstream_proxy_url", "user_agent", "os_version"} {
-		if _, exists := seenBodies[2][key]; exists {
-			t.Fatalf("legacy request should omit empty %s, got %v", key, seenBodies[2])
+		if _, exists := seenBodies[3][key]; exists {
+			t.Fatalf("legacy request should omit empty %s, got %v", key, seenBodies[3])
 		}
 	}
 }
@@ -942,8 +977,8 @@ func TestStoreFrameworkState_DiscardsLegacyConfigurator221AndAuthHost(t *testing
 			LastAuthHost:        "p25-buy.itunes.apple.com",
 			ConfiguratorProfile: "Configurator/2.18",
 		})
-		if c.sapBag == nil || c.sapBag.AuthEndpoint != "https://p25-buy.itunes.apple.com/WebObjects/MZFinance.woa/wa/authenticate" || !c.ConfiguratorProfileActive || c.lastAuthHost != "p25-buy.itunes.apple.com" {
-			t.Fatalf("valid Configurator/2.18 buy host snapshot was not preserved: sapBag=%+v active=%v host=%q", c.sapBag, c.ConfiguratorProfileActive, c.lastAuthHost)
+		if c.sapBag == nil || c.sapBag.AuthEndpoint != "https://p25-buy.itunes.apple.com/WebObjects/MZFinance.woa/wa/authenticate/" || !c.ConfiguratorProfileActive || c.lastAuthHost != "p25-buy.itunes.apple.com" {
+			t.Fatalf("valid Configurator/2.18 buy host snapshot was not preserved/normalized: sapBag=%+v active=%v host=%q", c.sapBag, c.ConfiguratorProfileActive, c.lastAuthHost)
 		}
 	})
 }

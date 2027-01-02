@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
@@ -40,6 +41,8 @@ type AccountDevice struct {
 	ID                        string `json:"id"`
 	Name                      string `json:"name"`
 	ModelName                 string `json:"model_name"`
+	DeviceClass               string `json:"device_class,omitempty"`
+	IconURL                   string `json:"icon_url,omitempty"`
 	OSVersion                 string `json:"os_version,omitempty"`
 	LastUpdated               string `json:"last_updated,omitempty"`
 	DeviceFingerprint         string `json:"device_fingerprint,omitempty"`
@@ -50,6 +53,33 @@ type AccountDevice struct {
 	SerialSuffix              string `json:"serial_suffix"`
 	IsTrustedDevice           bool   `json:"is_trusted_device"`
 	SupportsVerificationCodes bool   `json:"supports_verification_codes"`
+}
+
+func sanitizeAppleDeviceIconURL(raw string) string {
+	for i := 0; i < len(raw); i++ {
+		if raw[i] < 0x20 || raw[i] == 0x7f {
+			return ""
+		}
+	}
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	u, err := url.Parse(s)
+	if err != nil || u == nil || u.Opaque != "" {
+		return ""
+	}
+	if u.Scheme != "https" || u.User != nil || u.Port() != "" || strings.Contains(u.Host, ":") {
+		return ""
+	}
+	host := u.Hostname()
+	if !strings.EqualFold(host, "appleid.cdn-apple.com") && !strings.EqualFold(host, "statici.icloud.com") {
+		return ""
+	}
+	if !strings.HasPrefix(u.Path, "/") {
+		return ""
+	}
+	return u.String()
 }
 
 func maskSerialSuffix(serial string) string {
@@ -68,11 +98,30 @@ func (c *GSAClient) applyAuthKitDeviceHeaders(req *http.Request, anisette map[st
 		req.Header.Set("X-Mme-Client-Info", ci)
 	}
 	persona := devicePersonaFromHeaders(anisette)
-	if persona.HardwareProfile.AKDUserAgent != "" {
-		req.Header.Set("User-Agent", persona.HardwareProfile.AKDUserAgent)
+	if ua := normalizeGSAUserAgent(persona.HardwareProfile.AKDUserAgent); ua != "" {
+		req.Header.Set("User-Agent", ua)
+	} else if ua := normalizeGSAUserAgent(req.Header.Get("User-Agent")); ua != "" {
+		req.Header.Set("User-Agent", ua)
 	}
 	req.Header.Set("Accept", "*/*")
 	req.Header.Set("Accept-Language", acceptLanguageHeader(persona.Route.Language, ""))
+}
+
+func mapPostDataGSAStatusError(err error) error {
+	if err == nil {
+		return nil
+	}
+	var statusErr *GSAStatusError
+	if errors.As(err, &statusErr) && statusErr != nil {
+		switch statusErr.Code {
+		case -22411, -22406, -20101:
+			return fmt.Errorf("%w: %w", ErrDeviceIdentityRequired, statusErr)
+		}
+	}
+	if errors.Is(err, ErrInvalidCredentials) {
+		return fmt.Errorf("%w: %w", ErrDeviceIdentityRequired, err)
+	}
+	return err
 }
 
 // RegisterDevice submits Apple's AuthKit postdata liveness & PushToken registration.
@@ -86,40 +135,47 @@ func (c *GSAClient) RegisterDevice(ctx context.Context, adsid, heartbeat, device
 	if adsid == "" || heartbeat == "" || deviceName == "" || !utf8.ValidString(deviceName) || utf8.RuneCountInString(deviceName) > 64 || len(pushToken) != 32 {
 		return ErrDeviceRegistration
 	}
-	anisette, err := c.Headers(ctx)
-	if err != nil {
-		return err
-	}
-	route := ResolveServiceRoute(anisette)
-	locale := route.Locale
-	partition := route.Partition
-	signinPartition := 0
-	if partition == "1" {
-		signinPartition = 1
-	}
-	body, err := plist.Marshal(map[string]any{
-		"Header": map[string]any{"Version": "1.0.1"},
-		"Request": map[string]any{
-			"dn":              deviceName,
-			"event":           "liveness",
-			"loc":             locale,
-			"services":        []string{"icloud"},
-			"cfuids":          []string{},
-			"cdpStatus":       false,
-			"circleStatus":    false,
-			"otStatus":        false,
-			"rep":             1,
-			"ut":              1,
-			"signinPartition": signinPartition,
-			"ptkn":            strings.ToUpper(hex.EncodeToString(pushToken)),
-		},
-	}, plist.XMLFormat)
-	if err != nil {
-		return ErrDeviceRegistration
-	}
-	defer clear(body)
+	var (
+		headerErr error
+		lastBody  []byte
+	)
+	defer func() { clear(lastBody) }()
 
 	resp, err := doNativeWithTransientRetry(ctx, c.client, false, func() (*http.Request, error) {
+		anisette, hErr := c.Headers(ctx)
+		if hErr != nil {
+			headerErr = hErr
+			return nil, hErr
+		}
+		route := ResolveServiceRoute(anisette)
+		locale := route.Locale
+		partition := route.Partition
+		signinPartition := 0
+		if partition == "1" {
+			signinPartition = 1
+		}
+		body, mErr := plist.Marshal(map[string]any{
+			"Header": map[string]any{"Version": "1.0.1"},
+			"Request": map[string]any{
+				"dn":              deviceName,
+				"event":           "liveness",
+				"loc":             locale,
+				"services":        []string{"icloud"},
+				"cfuids":          []string{},
+				"cdpStatus":       false,
+				"circleStatus":    false,
+				"otStatus":        false,
+				"rep":             1,
+				"ut":              1,
+				"signinPartition": signinPartition,
+				"ptkn":            strings.ToUpper(hex.EncodeToString(pushToken)),
+			},
+		}, plist.XMLFormat)
+		if mErr != nil {
+			return nil, mErr
+		}
+		clear(lastBody)
+		lastBody = body
 		req, reqErr := http.NewRequestWithContext(ctx, http.MethodPost, authKitPostDataURL, bytes.NewReader(body))
 		if reqErr != nil {
 			return nil, reqErr
@@ -144,6 +200,9 @@ func (c *GSAClient) RegisterDevice(ctx context.Context, adsid, heartbeat, device
 		return req, nil
 	})
 	if err != nil {
+		if headerErr != nil {
+			return headerErr
+		}
 		if errors.Is(err, errNativeRequestBuild) {
 			return ErrDeviceRegistration
 		}
@@ -154,7 +213,7 @@ func (c *GSAClient) RegisterDevice(ctx context.Context, adsid, heartbeat, device
 	}
 	defer resp.Body.Close()
 	switch resp.StatusCode {
-	case http.StatusUnauthorized:
+	case http.StatusUnauthorized, http.StatusMisdirectedRequest:
 		return ErrDeviceIdentityRequired
 	case http.StatusForbidden:
 		return ErrDevicePermission
@@ -187,11 +246,11 @@ func (c *GSAClient) RegisterDevice(ctx context.Context, adsid, heartbeat, device
 	}
 	if _, present := doc["Status"]; present {
 		_, err := gsaStatus(doc)
-		return err
+		return mapPostDataGSAStatusError(err)
 	}
 	if _, present := doc["ec"]; present {
 		_, err := gsaStatus(doc)
-		return err
+		return mapPostDataGSAStatusError(err)
 	}
 	return nil
 }
@@ -201,11 +260,13 @@ func (c *GSAClient) ListAccountDevices(ctx context.Context, adsid, identityToken
 	if adsid == "" || identityToken == "" {
 		return nil, ErrDeviceIdentityRequired
 	}
-	anisette, err := c.Headers(ctx)
-	if err != nil {
-		return nil, err
-	}
+	var headerErr error
 	resp, err := doNativeWithTransientRetry(ctx, c.client, true, func() (*http.Request, error) {
+		anisette, hErr := c.Headers(ctx)
+		if hErr != nil {
+			headerErr = hErr
+			return nil, hErr
+		}
 		req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, authKitDevicesURL, nil)
 		if reqErr != nil {
 			return nil, reqErr
@@ -216,6 +277,9 @@ func (c *GSAClient) ListAccountDevices(ctx context.Context, adsid, identityToken
 		return req, nil
 	})
 	if err != nil {
+		if headerErr != nil {
+			return nil, headerErr
+		}
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
@@ -245,6 +309,12 @@ func (c *GSAClient) ListAccountDevices(ctx context.Context, adsid, identityToken
 				Name                      string `json:"name"`
 				ModelName                 string `json:"modelName"`
 				ModelDisplayName          string `json:"modelDisplayName"`
+				DeviceClass               string `json:"deviceClass"`
+				QualifiedDeviceClass      string `json:"qualifiedDeviceClass"`
+				ListImageLocation2x       string `json:"listImageLocation2x"`
+				ListImageLocation         string `json:"listImageLocation"`
+				InfoboxImageLocation2x    string `json:"infoboxImageLocation2x"`
+				InfoboxImageLocation      string `json:"infoboxImageLocation"`
 				OSVersion                 string `json:"osVersion"`
 				SWVersion                 string `json:"swVersion"`
 				OperatingSystemVersion    string `json:"operatingSystemVersion"`
@@ -294,10 +364,28 @@ func (c *GSAClient) ListAccountDevices(ctx context.Context, adsid, identityToken
 			sum := sha256.Sum256([]byte("apple-device-serial:" + strings.ToUpper(serial)))
 			identityFingerprint = hex.EncodeToString(sum[:])
 		}
+		deviceClass := strings.TrimSpace(item.DeviceClass)
+		if deviceClass == "" {
+			deviceClass = strings.TrimSpace(item.QualifiedDeviceClass)
+		}
+		iconURL := ""
+		for _, candidate := range []string{
+			item.ListImageLocation2x,
+			item.ListImageLocation,
+			item.InfoboxImageLocation2x,
+			item.InfoboxImageLocation,
+		} {
+			if sanitized := sanitizeAppleDeviceIconURL(candidate); sanitized != "" {
+				iconURL = sanitized
+				break
+			}
+		}
 		devices = append(devices, NormalizeAccountDeviceDisplay(AccountDevice{
 			ID:                        strings.TrimSpace(item.ID),
 			Name:                      strings.TrimSpace(item.Name),
 			ModelName:                 model,
+			DeviceClass:               deviceClass,
+			IconURL:                   iconURL,
 			OSVersion:                 osVersion,
 			LastUpdated:               updated,
 			DeviceFingerprint:         fingerprint,
@@ -329,12 +417,14 @@ func (c *GSAClient) GetAccountDeviceDetail(ctx context.Context, adsid, identityT
 	if adsid == "" || identityToken == "" || deviceID == "" || strings.ContainsAny(deviceID, "/?#\\ ") {
 		return nil, ErrUpstreamService
 	}
-	anisette, err := c.Headers(ctx)
-	if err != nil {
-		return nil, err
-	}
 	endpoint := authKitDeviceBase + url.PathEscape(deviceID)
+	var headerErr error
 	resp, err := doNativeWithTransientRetry(ctx, c.client, true, func() (*http.Request, error) {
+		anisette, hErr := c.Headers(ctx)
+		if hErr != nil {
+			headerErr = hErr
+			return nil, hErr
+		}
 		req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 		if reqErr != nil {
 			return nil, reqErr
@@ -345,6 +435,9 @@ func (c *GSAClient) GetAccountDeviceDetail(ctx context.Context, adsid, identityT
 		return req, nil
 	})
 	if err != nil {
+		if headerErr != nil {
+			return nil, headerErr
+		}
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
@@ -388,11 +481,13 @@ func (c *GSAClient) RemoveAccountDevice(ctx context.Context, adsid, identityToke
 	if adsid == "" || identityToken == "" {
 		return ErrDeviceIdentityRequired
 	}
-	anisette, err := c.Headers(ctx)
-	if err != nil {
-		return err
-	}
+	var headerErr error
 	resp, err := doNativeWithTransientRetry(ctx, c.client, false, func() (*http.Request, error) {
+		anisette, hErr := c.Headers(ctx)
+		if hErr != nil {
+			headerErr = hErr
+			return nil, hErr
+		}
 		req, reqErr := http.NewRequestWithContext(ctx, http.MethodDelete, authKitDeviceBase+url.PathEscape(deviceID), nil)
 		if reqErr != nil {
 			return nil, reqErr
@@ -403,6 +498,9 @@ func (c *GSAClient) RemoveAccountDevice(ctx context.Context, adsid, identityToke
 		return req, nil
 	})
 	if err != nil {
+		if headerErr != nil {
+			return headerErr
+		}
 		if errors.Is(err, errNativeRequestBuild) {
 			return ErrDeviceRemoveFailed
 		}

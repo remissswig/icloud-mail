@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"icloud-api/internal/domain"
 	"icloud-api/internal/netproxy"
 	"icloud-api/internal/store"
 )
@@ -102,6 +103,10 @@ type Config struct {
 	NativeTimeout              time.Duration
 	CodeReplayWindow           time.Duration
 	LocalCodePollInterval      time.Duration
+	CreationMatureSpecRaw      string
+	CreationMaturePolicy       *domain.CreationCadencePolicy
+	CreationCanarySpecsRaw     string
+	CreationCanaryPolicies     map[int64]domain.CreationCadencePolicy
 }
 
 // HasBroadPrivateTrustedProxies reports whether trusted-proxy configuration
@@ -262,8 +267,8 @@ func Load() (Config, error) {
 		dst      *int
 		fallback int
 	}{
-		{"ICLOUD_API_PUBLIC_RATE_LIMIT_IP_PER_MIN", &cfg.PublicRateLimitIPPerMin, 120},
-		{"ICLOUD_API_PUBLIC_RATE_LIMIT_IP_BURST", &cfg.PublicRateLimitIPBurst, 40},
+		{"ICLOUD_API_PUBLIC_RATE_LIMIT_IP_PER_MIN", &cfg.PublicRateLimitIPPerMin, 600},
+		{"ICLOUD_API_PUBLIC_RATE_LIMIT_IP_BURST", &cfg.PublicRateLimitIPBurst, 120},
 		{"ICLOUD_API_PUBLIC_RATE_LIMIT_KEY_PER_MIN", &cfg.PublicRateLimitKeyPerMin, 60},
 		{"ICLOUD_API_PUBLIC_RATE_LIMIT_KEY_BURST", &cfg.PublicRateLimitKeyBurst, 20},
 	} {
@@ -310,7 +315,7 @@ func Load() (Config, error) {
 	if cfg.WriteTimeout, err = envDuration("ICLOUD_API_WRITE_TIMEOUT", 2*cfg.SyncTimeout+10*time.Second); err != nil {
 		return Config{}, err
 	}
-	if cfg.IdleTimeout, err = envDuration("ICLOUD_API_IDLE_TIMEOUT", time.Minute); err != nil {
+	if cfg.IdleTimeout, err = envDuration("ICLOUD_API_IDLE_TIMEOUT", 90*time.Second); err != nil {
 		return Config{}, err
 	}
 	if cfg.DBSlowQueryMS, err = envInt("ICLOUD_DB_SLOW_QUERY_MS", 500); err != nil {
@@ -320,7 +325,7 @@ func Load() (Config, error) {
 	if cfg.ShutdownTimeout, err = envDuration("ICLOUD_API_SHUTDOWN_TIMEOUT", 10*time.Second); err != nil {
 		return Config{}, err
 	}
-	if cfg.SyncConcurrency, err = envInt("ICLOUD_API_SYNC_CONCURRENCY", 3); err != nil {
+	if cfg.SyncConcurrency, err = envInt("ICLOUD_API_SYNC_CONCURRENCY", 0); err != nil {
 		return Config{}, err
 	}
 	if cfg.MaxMessageBytes, err = envInt64("ICLOUD_API_MAX_MESSAGE_BYTES", 100<<20); err != nil {
@@ -474,6 +479,35 @@ func Load() (Config, error) {
 	if cfg.NativeTimeout < 5*time.Second || cfg.NativeTimeout > 2*time.Minute {
 		return Config{}, fmt.Errorf("ICLOUD_API_NATIVE_TIMEOUT 必须在 5s 到 2m 之间")
 	}
+	cfg.CreationMatureSpecRaw = strings.TrimSpace(os.Getenv("ICLOUD_API_CREATION_MATURE_SPEC"))
+	switch strings.ToLower(cfg.CreationMatureSpecRaw) {
+	case "":
+		mature := domain.DefaultMatureCreationCadencePolicy()
+		cfg.CreationMaturePolicy = &mature
+	case "off", "disabled", "none", "conservative", "false":
+		cfg.CreationMaturePolicy = nil
+	default:
+		mature, parseErr := domain.ParseCreationPolicySpec(cfg.CreationMatureSpecRaw, false)
+		if parseErr != nil {
+			// Fail closed: invalid override falls back to conservative 23/h policy.
+			slog.Error("invalid ICLOUD_API_CREATION_MATURE_SPEC; failing closed to conservative 23/h policy", "error", parseErr)
+			cfg.CreationMaturePolicy = nil
+		} else {
+			cfg.CreationMaturePolicy = &mature
+		}
+	}
+	cfg.CreationCanarySpecsRaw = strings.TrimSpace(os.Getenv("ICLOUD_API_CREATION_CANARY_SPECS"))
+	if cfg.CreationCanarySpecsRaw != "" {
+		policies, parseErr := domain.ParseCreationCanarySpecs(cfg.CreationCanarySpecsRaw)
+		if parseErr != nil {
+			// Fail closed: malformed or out-of-bounds canary specs also disable
+			// default mature acceleration so all accounts stay on conservative 23/h.
+			slog.Error("invalid ICLOUD_API_CREATION_CANARY_SPECS; failing closed to conservative 23/h policy", "error", parseErr)
+			cfg.CreationMaturePolicy = nil
+		} else {
+			cfg.CreationCanaryPolicies = policies
+		}
+	}
 
 	if strings.TrimSpace(cfg.AdminUsername) == "" {
 		return Config{}, fmt.Errorf("ICLOUD_API_ADMIN_USER 不能为空")
@@ -484,8 +518,11 @@ func Load() (Config, error) {
 	if cfg.OAuthToken != "" && (len(cfg.OAuthToken) < 32 || len(cfg.OAuthToken) > 4096 || strings.ContainsAny(cfg.OAuthToken, " \t\r\n")) {
 		return Config{}, fmt.Errorf("ICLOUD_API_OAUTH_TOKEN 必须为 32 到 4096 个不含空白的字符")
 	}
-	if cfg.SyncConcurrency < 1 || cfg.SyncConcurrency > 16 {
-		return Config{}, fmt.Errorf("ICLOUD_API_SYNC_CONCURRENCY 必须在 1 到 16 之间")
+	if cfg.SyncConcurrency < 0 || cfg.SyncConcurrency > 512 {
+		return Config{}, fmt.Errorf("ICLOUD_API_SYNC_CONCURRENCY 必须在 0 到 512 之间")
+	}
+	if cfg.SyncConcurrency == 0 {
+		cfg.SyncConcurrency = resolveAdaptiveSyncConcurrency(cfg.DBMaxOpenConns)
 	}
 	if cfg.PollInterval < minPollInterval || cfg.PollInterval > maxPollInterval {
 		return Config{}, fmt.Errorf("ICLOUD_API_POLL_INTERVAL 必须在 10s 到 24h 之间")
@@ -570,6 +607,11 @@ func CheckSecretFilePermissions(path string) error {
 		return fmt.Errorf("secret file %s has mode %04o; regular file with chmod 600 recommended", path, info.Mode().Perm())
 	}
 	return nil
+}
+
+func resolveAdaptiveSyncConcurrency(dbMaxOpenConns int) int {
+	target := min(runtime.GOMAXPROCS(0)*4, dbMaxOpenConns/2)
+	return min(max(target, 8), 64)
 }
 
 func parseDBMaxOpenConns(raw string, logger *slog.Logger) int {
@@ -682,8 +724,8 @@ func NormalizePublicRateLimit(cfg *Config) error {
 		dst      *int
 		fallback int
 	}{
-		{"ICLOUD_API_PUBLIC_RATE_LIMIT_IP_PER_MIN", &cfg.PublicRateLimitIPPerMin, 120},
-		{"ICLOUD_API_PUBLIC_RATE_LIMIT_IP_BURST", &cfg.PublicRateLimitIPBurst, 40},
+		{"ICLOUD_API_PUBLIC_RATE_LIMIT_IP_PER_MIN", &cfg.PublicRateLimitIPPerMin, 600},
+		{"ICLOUD_API_PUBLIC_RATE_LIMIT_IP_BURST", &cfg.PublicRateLimitIPBurst, 120},
 		{"ICLOUD_API_PUBLIC_RATE_LIMIT_KEY_PER_MIN", &cfg.PublicRateLimitKeyPerMin, 60},
 		{"ICLOUD_API_PUBLIC_RATE_LIMIT_KEY_BURST", &cfg.PublicRateLimitKeyBurst, 20},
 	} {

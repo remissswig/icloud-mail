@@ -18,7 +18,7 @@
             {{ resolvedAutoStatusLabel }}
           </el-tag>
           <el-tag
-            v-if="showWarmupBanner"
+            v-if="showWarmupTag"
             :type="warmupTagType"
             size="small"
             disable-transitions
@@ -27,8 +27,8 @@
           </el-tag>
         </div>
         <div class="auto-creation-panel__status-line">
-          <span v-if="!autoCreation.enabled" class="field-help">
-            {{ tt("自动创建当前已手动暂停，可随时按需开启。", "Auto creation is manually paused. Turn it on anytime when needed.") }}
+          <span v-if="!autoCreation.enabled" :class="autoCreationPausedOnError ? 'auto-creation-panel__status-error' : 'field-help'">
+            {{ pausedAutoCreationDescription }}
           </span>
           <span v-else class="lg-tabular">
             {{ tt("最近尝试 {time}", "Last attempt {time}", { time: formatTime(autoCreation.lastAttemptedAt, { seconds: true }) }) }}
@@ -61,10 +61,10 @@
       </div>
     </div>
 
-    <div v-if="showWarmupBanner" class="auto-creation-warmup-bar lg-crystal-subrow" role="status">
+    <div v-if="showWarmupActionBar" class="auto-creation-warmup-bar lg-crystal-subrow" role="status">
       <div class="auto-creation-warmup-bar__copy">
         <span class="auto-creation-warmup-bar__note">
-          {{ t("accountsSec.detail.warmupManualNote", {}, "手动创建不受预热限制") }}
+          {{ t("accountsSec.detail.warmupManualNote", {}, "新接入账号处于预热期，系统会自动放慢自动创建防风控（手动创建不受限）；确认是老号可豁免") }}
         </span>
         <span v-if="warmupAgeText" class="auto-creation-warmup-bar__meta lg-tabular">
           · {{ warmupAgeText }}
@@ -89,10 +89,20 @@
       </el-button>
     </div>
 
+    <div v-if="policyNoticeText" class="auto-creation-policy-note lg-crystal-subrow" role="status">
+      <span>{{ policyNoticeText }}</span>
+    </div>
+
     <details class="settings-disclosure">
       <summary>{{ tt("计划详情", "Schedule Details") }}</summary>
-      <p>
-        {{ tt("每小时最多自动尝试 23 次（至少间隔 2 分钟），遇限流自动暂停；立即创建请用上方批量功能。", "Up to 23 auto attempts/hour (min 2m apart); pauses on rate limits. Use batch creation above for immediate runs.") }}
+      <p class="lg-tabular">
+        {{
+          tt(
+            "每小时最多自动尝试 {hourly} 次（至少间隔 {interval}），遇限流自动暂停退避；立即创建请用上方批量功能。",
+            "Up to {hourly} auto attempts/hour (min {interval} apart); pauses and backs off on rate limits. Use batch creation above for immediate runs.",
+            { hourly: formatNumber(effectiveHourlyLimit), interval: formattedMinInterval },
+          )
+        }}
       </p>
       <dl class="auto-creation-metrics">
         <div>
@@ -100,6 +110,10 @@
           <dd class="lg-tabular" aria-live="polite" aria-atomic="true">
             {{ formatNumber(account.aliasCount ?? 0) }}
           </dd>
+        </div>
+        <div>
+          <dt>{{ tt("当前速率上限", "Effective Rate Limit") }}</dt>
+          <dd class="lg-tabular">{{ effectiveCadenceSummary }}</dd>
         </div>
         <div>
           <dt>{{ tt("下次执行", "Next Run") }}</dt>
@@ -137,11 +151,11 @@
     </details>
 
     <div
-      v-if="autoCreation.enabled && autoCreation.lastError && !isAutoCreationRateLimited(autoCreation)"
+      v-if="autoCreation.lastError && !isAutoCreationRateLimited(autoCreation)"
       class="auto-creation-error"
       role="status"
     >
-      <strong>{{ tt("最近异常", "Last Issue") }}</strong>
+      <strong>{{ autoCreation.enabled ? tt("最近异常", "Last Issue") : tt("暂停原因", "Pause Reason") }}</strong>
       <span>{{ localizedAutoError(autoCreation.lastError) }}</span>
     </div>
   </div>
@@ -346,6 +360,8 @@ const emit = defineEmits([
 const STATUS_ZH_TO_EN = Object.freeze({
   "加载中…": "Loading…",
   "主号已停用": "Account Disabled",
+  "异常已暂停": "Paused on Error",
+  "已达上限": "Capacity Full",
   "手动暂停中": "Manually Paused",
   "未开启": "Off",
   "已暂停": "Paused",
@@ -363,8 +379,40 @@ const STATUS_ZH_TO_EN = Object.freeze({
   "已开启": "Enabled",
 });
 
+const autoCreationPausedOnError = computed(
+  () => !props.autoCreation?.enabled && Boolean(String(props.autoCreation?.lastError || "").trim()),
+);
+
+const autoCreationAtCapacity = computed(
+  () => !props.autoCreation?.enabled && !autoCreationPausedOnError.value && Number(props.account?.aliasCount ?? 0) >= 750,
+);
+
+const pausedAutoCreationDescription = computed(() => {
+  if (autoCreationPausedOnError.value) {
+    return tt(
+      "自动创建因下方异常暂停，排查或重连后可重新开启。",
+      "Auto creation paused due to the issue below. Resolve or reconnect, then turn it back on.",
+    );
+  }
+  if (autoCreationAtCapacity.value) {
+    return tt(
+      "隐私邮箱已达到 750 个容量上限，自动创建已完成并停止。",
+      "This account reached the 750 Hide My Email alias limit; auto creation has finished.",
+    );
+  }
+  return tt(
+    "自动创建当前已手动暂停，可随时按需开启。",
+    "Auto creation is manually paused. Turn it on anytime when needed.",
+  );
+});
+
 const resolvedAutoStatusType = computed(() => {
-  if (!props.autoCreation?.enabled) return "info";
+  if (props.account && !props.account.enabled) return "info";
+  if (!props.autoCreation?.enabled) {
+    if (autoCreationPausedOnError.value) return "danger";
+    if (autoCreationAtCapacity.value) return "success";
+    return "info";
+  }
   return props.autoCreationStatusType(props.autoCreation);
 });
 
@@ -373,11 +421,62 @@ const resolvedAutoStatusLabel = computed(() => {
     return tt("主号已停用", "Account Disabled");
   }
   if (!props.autoCreation?.enabled) {
+    if (autoCreationPausedOnError.value) {
+      return tt("异常已暂停", "Paused on Error");
+    }
+    if (autoCreationAtCapacity.value) {
+      return tt("已达上限", "Capacity Full");
+    }
     return t("common.manualPaused", {}, tt("手动暂停中", "Manually Paused"));
   }
   const raw = String(props.autoCreationStatusLabel(props.autoCreation) || "").trim();
   const en = STATUS_ZH_TO_EN[raw];
   return en ? tt(raw, en) : raw;
+});
+
+const effectiveHourlyLimit = computed(() => {
+  const raw = Number(props.autoCreation?.hourlyLimit ?? props.autoCreation?.hourly_limit);
+  return Number.isFinite(raw) && raw > 0 ? Math.trunc(raw) : 23;
+});
+
+const effectiveMinIntervalSeconds = computed(() => {
+  const raw = Number(props.autoCreation?.minIntervalSeconds ?? props.autoCreation?.min_interval_seconds);
+  return Number.isFinite(raw) && raw > 0 ? Math.trunc(raw) : 120;
+});
+
+const formattedMinInterval = computed(() => {
+  const seconds = effectiveMinIntervalSeconds.value;
+  if (seconds % 60 === 0) {
+    return tt("{m} 分钟", "{m}m", { m: seconds / 60 });
+  }
+  return tt("{s} 秒", "{s}s", { s: seconds });
+});
+
+const effectiveChannelSplit = computed(() => {
+  const accountRaw = Number(props.autoCreation?.accountHourlyLimit ?? props.autoCreation?.account_hourly_limit);
+  const webRaw = Number(props.autoCreation?.webHourlyLimit ?? props.autoCreation?.web_hourly_limit);
+  if (Number.isFinite(accountRaw) && accountRaw > 0 && Number.isFinite(webRaw) && webRaw > 0) {
+    return `${Math.trunc(accountRaw)}+${Math.trunc(webRaw)}`;
+  }
+  return effectiveHourlyLimit.value === 23 ? "19+4" : "";
+});
+
+const effectiveCadenceSummary = computed(() => {
+  const hourly = formatNumber(effectiveHourlyLimit.value);
+  const interval = formattedMinInterval.value;
+  const split = effectiveChannelSplit.value;
+  if (split) {
+    return tt(
+      "{hourly} 次/小时 ({split} · 最小间隔 {interval})",
+      "{hourly}/h ({split} · min {interval})",
+      { hourly, split, interval },
+    );
+  }
+  return tt(
+    "{hourly} 次/小时 (最小间隔 {interval})",
+    "{hourly}/h (min {interval})",
+    { hourly, interval },
+  );
 });
 
 const resolvedWarmup = computed(() => {
@@ -398,30 +497,52 @@ const resolvedWarmup = computed(() => {
   return { stageLabel, stage, exempt, hourlyLimit, ageHours, exemptReason };
 });
 
-const showWarmupBanner = computed(() => {
+// Respect backend warmup stage/label instead of hardcoding 72h so custom
+// WarmupStage1Hours policies and active exemptions keep their badge & controls.
+const warmupGraduated = computed(() => {
   const w = resolvedWarmup.value;
   if (!w) return false;
-  return true;
+  if (w.exempt || w.stageLabel === "exempt") return false;
+  if (w.stageLabel === "cold_start" || w.stageLabel === "ramping") return false;
+  return w.stageLabel === "steady" || (w.stage !== null && w.stage >= 2);
+});
+
+const showWarmupTag = computed(() => Boolean(resolvedWarmup.value));
+
+// Hide the warmup control bar once the backend reports the account has
+// naturally graduated to steady state; keep it visible during onboarding
+// stages and while an explicit exemption can still be revoked.
+const showWarmupActionBar = computed(() => {
+  const w = resolvedWarmup.value;
+  if (!w) return false;
+  return !warmupGraduated.value;
 });
 
 const warmupTagType = computed(() => {
   const w = resolvedWarmup.value;
   if (!w) return "info";
+  if (warmupGraduated.value) {
+    return effectiveHourlyLimit.value >= 30 ? "success" : "info";
+  }
   if (w.exempt || w.stageLabel === "exempt") return "success";
   if (w.stageLabel === "cold_start" || w.stage === 0) return "warning";
   if (w.stageLabel === "ramping" || w.stage === 1) return "primary";
-  return "info";
+  return effectiveHourlyLimit.value >= 30 ? "success" : "info";
 });
 
 const warmupBadgeLabel = computed(() => {
   const w = resolvedWarmup.value;
   if (!w) return "";
-  const limit = w.hourlyLimit;
+  const steadyCap = effectiveHourlyLimit.value;
+  if (warmupGraduated.value) {
+    return t("accountsSec.detail.warmupSteadyBadge", { limit: steadyCap }, `稳态运行 · 限 ${steadyCap}/时`);
+  }
   if (w.exempt || w.stageLabel === "exempt") {
-    return limit !== null && limit > 0
-      ? t("accountsSec.detail.warmupExemptBadge", { limit }, `已豁免预热 · 限 ${limit}/时`)
+    return steadyCap > 0
+      ? t("accountsSec.detail.warmupExemptBadge", { limit: steadyCap }, `已豁免预热 · 限 ${steadyCap}/时`)
       : t("accountsSec.detail.warmupExemptBadgeNoLimit", {}, "已豁免预热");
   }
+  const limit = w.hourlyLimit;
   if (w.stageLabel === "cold_start" || w.stage === 0) {
     const cap = limit !== null && limit > 0 ? limit : 4;
     return t("accountsSec.detail.warmupColdStartBadge", { limit: cap }, `冷启动预热中 · 限 ${cap}/时`);
@@ -430,9 +551,65 @@ const warmupBadgeLabel = computed(() => {
     const cap = limit !== null && limit > 0 ? limit : 12;
     return t("accountsSec.detail.warmupRampingBadge", { limit: cap }, `爬坡预热中 · 限 ${cap}/时`);
   }
-  return limit !== null && limit > 0
-    ? t("accountsSec.detail.warmupSteadyBadge", { limit }, `稳态运行 · 限 ${limit}/时`)
-    : "";
+  return t("accountsSec.detail.warmupSteadyBadge", { limit: steadyCap }, `稳态运行 · 限 ${steadyCap}/时`);
+});
+
+const policyNoticeText = computed(() => {
+  if (effectiveHourlyLimit.value >= 30) return "";
+  const reason = String(props.autoCreation?.policyReason ?? props.autoCreation?.policy_reason ?? "").trim();
+  if (!reason) return "";
+  const recoverAtRaw = props.autoCreation?.policyRecoverAt ?? props.autoCreation?.policy_recover_at ?? null;
+  const recoverFormatted = recoverAtRaw ? formatTime(recoverAtRaw, { seconds: false }) : "";
+  const limit = formatNumber(effectiveHourlyLimit.value);
+  switch (reason) {
+    case "recent_cooldown":
+      return recoverFormatted
+        ? tt(
+            "近 24 小时触发过限流保护，当前暂按 {limit}/时 保守运行，预计 {time} 自动恢复 30/时。",
+            "Rate-limited within the last 24h; running conservatively at {limit}/h and expected to restore 30/h at {time}.",
+            { limit, time: recoverFormatted },
+          )
+        : tt(
+            "近 24 小时触发过限流保护，当前暂按 {limit}/时 保守运行，满 24 小时无新限流后自动恢复 30/时。",
+            "Rate-limited within the last 24h; running conservatively at {limit}/h until 24h clear.",
+            { limit },
+          );
+    case "pacing_cautious":
+      return tt(
+        "账号当前处于谨慎节流观察期（{limit}/时），持续稳定后自动恢复 30/时。",
+        "Account is in cautious pacing mode ({limit}/h) and will restore 30/h automatically once stable.",
+        { limit },
+      );
+    case "risk_blocked":
+      return recoverFormatted
+        ? tt(
+            "账号处于风控静默保护期，当前暂按 {limit}/时 保守运行（观察至 {time}）。",
+            "Account is under risk protection ({limit}/h) until {time}.",
+            { limit, time: recoverFormatted },
+          )
+        : tt(
+            "账号处于风控保护状态，当前暂按 {limit}/时 保守运行。",
+            "Account is under risk protection and limited to {limit}/h.",
+            { limit },
+          );
+    case "self_heal_isolated":
+      return tt(
+        "账号正处于异常自愈隔离观察期（{limit}/时），恢复健康后自动切回 30/时。",
+        "Account is in self-heal isolation ({limit}/h) and will restore 30/h once healthy.",
+        { limit },
+      );
+    case "young_account":
+      if (showWarmupActionBar.value) return "";
+      return recoverFormatted
+        ? tt(
+            "新接入不满 72 小时，当前暂按 {limit}/时 保守运行，预计 {time} 自动解锁 30/时。",
+            "Account linked for under 72h; running at {limit}/h and unlocking 30/h at {time}.",
+            { limit, time: recoverFormatted },
+          )
+        : "";
+    default:
+      return "";
+  }
 });
 
 const warmupAgeText = computed(() => {
@@ -521,6 +698,21 @@ function applyAliasEnabledFilter() {
   margin-top: 4px;
   color: var(--text-secondary);
   font-size: 12px;
+  font-variant-numeric: tabular-nums lining-nums;
+}
+
+.auto-creation-panel__status-error {
+  color: var(--el-color-danger, #f56c6c);
+  font-weight: 500;
+}
+
+.auto-creation-policy-note {
+  margin-top: 8px;
+  padding: 7px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--lg-page-card-rim, var(--border));
+  font-size: 12px;
+  color: var(--text-secondary);
   font-variant-numeric: tabular-nums lining-nums;
 }
 

@@ -144,15 +144,6 @@ func (s *Service) forwardingWebResponse(ctx context.Context, session *apple.Sess
 		}
 		validated, validateErr := s.client.Validate(ctx, validateSession)
 		if validateErr != nil {
-			var exchangeErr *apple.Error
-			if errors.As(validateErr, &exchangeErr) &&
-				exchangeErr.Op == "exchange Apple session token" &&
-				exchangeErr.StatusCode == http.StatusMisdirectedRequest &&
-				!apple.IsRateLimited(validateErr) && !errors.Is(validateErr, apple.ErrTermsRequired) {
-				// Treat a 421 on trusted-token accountLogin as an expired Web checkpoint
-				// so withForwardingWebSnapshot preserves TrustToken and triggers auto-login once.
-				return wrapError(CodeSessionExpired, ErrSessionExpired, errors.Join(apple.ErrInvalidSession, validateErr))
-			}
 			return mapAppleError(validateErr, false)
 		}
 		if identityErr := forwardingSessionIdentity(*session, validated); identityErr != nil {
@@ -368,7 +359,11 @@ func forwardingWriteRejected(err error) bool {
 		return true
 	}
 	var upstream *apple.Error
-	if errors.As(err, &upstream) && (upstream.StatusCode == http.StatusUnauthorized || upstream.StatusCode == http.StatusForbidden || upstream.StatusCode == 450 || upstream.StatusCode == http.StatusMisdirectedRequest) {
+	if errors.As(err, &upstream) && (upstream.StatusCode == http.StatusUnauthorized ||
+		upstream.StatusCode == http.StatusForbidden ||
+		upstream.StatusCode == 450 ||
+		upstream.StatusCode == http.StatusMisdirectedRequest ||
+		(upstream.Kind == apple.ErrService && strings.TrimSpace(upstream.ServiceCode) == "-26115")) {
 		return true
 	}
 	code := Code(err)

@@ -53,6 +53,11 @@ func (f *Fetcher) watchMailboxResolved(ctx context.Context, account domain.Accou
 	if err != nil {
 		return err
 	}
+	// Ensure cold IDLE dials share the Fetcher's egress pacer with a redacted
+	// egress key derived from the resolved proxy/direct route inside acquireArchiveLease.
+	if settings.egressPacer == nil && f != nil {
+		settings.egressPacer = f.currentEgressPacer()
+	}
 	settings.forIdleWatch = true
 	lease, err := acquireArchiveLease(ctx, account.ID, address, host, username, password, settings)
 	if err != nil {
@@ -326,26 +331,72 @@ const (
 )
 
 var (
-	activeIdleRenewInterval = 4 * time.Minute
+	activeIdleRenewInterval = 2 * time.Minute
 	idleGuardCheckInterval  = 10 * time.Second
 	idlePreemptResumeDelay  = time.Second
 )
 
 type idleDeadlineConn struct {
 	net.Conn
-	mu     sync.Mutex
-	idling bool
+	mu            sync.Mutex
+	idling        bool
+	activeTimeout time.Duration
+}
+
+func (c *idleDeadlineConn) setActiveTimeout(d time.Duration) {
+	if c == nil {
+		return
+	}
+	if d < 0 {
+		d = 0
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.activeTimeout = d
+	if !c.idling {
+		if d > 0 {
+			_ = c.Conn.SetDeadline(time.Now().Add(d))
+		} else {
+			_ = c.Conn.SetDeadline(time.Time{})
+		}
+	}
+}
+
+func (c *idleDeadlineConn) Read(p []byte) (int, error) {
+	c.mu.Lock()
+	if !c.idling && c.activeTimeout > 0 {
+		_ = c.Conn.SetReadDeadline(time.Now().Add(c.activeTimeout))
+	}
+	c.mu.Unlock()
+	return c.Conn.Read(p)
+}
+
+func (c *idleDeadlineConn) Write(p []byte) (int, error) {
+	c.mu.Lock()
+	if !c.idling && c.activeTimeout > 0 {
+		_ = c.Conn.SetWriteDeadline(time.Now().Add(c.activeTimeout))
+	}
+	c.mu.Unlock()
+	return c.Conn.Write(p)
 }
 
 func (c *idleDeadlineConn) SetReadDeadline(t time.Time) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.idling && !t.IsZero() {
-		// go-imap/v2 beta.8 sets a 30s respReadTimeout at the top of readResponse()
-		// before blocking for unilateral IDLE pushes. Stretch short read deadlines
-		// while idling to 29m (above go-imap's 28m IDLE restart cycle).
+	if c.idling {
+		// go-imap/v2 sets a short 30s respReadTimeout at the top of readResponse()
+		// and clears read deadlines on exit. Keep the 29m keepalive horizon intact
+		// throughout IDLE so neither short deadlines nor zero resets drop the guard.
+		if t.IsZero() {
+			return c.Conn.SetReadDeadline(time.Now().Add(idleKeepaliveReadHorizon))
+		}
 		if until := time.Until(t); until > 0 && until <= time.Minute {
 			return c.Conn.SetReadDeadline(time.Now().Add(idleKeepaliveReadHorizon))
+		}
+	}
+	if !c.idling && c.activeTimeout > 0 {
+		if t.IsZero() || time.Until(t) > c.activeTimeout {
+			return c.Conn.SetReadDeadline(time.Now().Add(c.activeTimeout))
 		}
 	}
 	return c.Conn.SetReadDeadline(t)
@@ -355,6 +406,8 @@ func (c *idleDeadlineConn) enableIdle() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.idling = true
+	c.activeTimeout = 0
+	_ = c.Conn.SetWriteDeadline(time.Time{})
 	return c.Conn.SetReadDeadline(time.Now().Add(idleKeepaliveReadHorizon))
 }
 

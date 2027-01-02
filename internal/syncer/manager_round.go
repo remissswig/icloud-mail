@@ -210,7 +210,7 @@ func (m *Manager) syncAllRoundDetailedWithContexts(
 	var wg sync.WaitGroup
 	var drainSlots chan struct{}
 	if continuations == nil && hasForwardDrain {
-		drainSlots = make(chan struct{}, min(max(cap(m.syncSlots), 2), 8))
+		drainSlots = make(chan struct{}, min(max(m.syncSlots.Limit(), 2), 8))
 	}
 	queueBackgroundDrain := func(accountID int64) {
 		if drainSlots == nil {
@@ -299,6 +299,12 @@ func (m *Manager) runRoundAccountSync(
 	markResult func(int64, error),
 ) {
 	account := task.account
+	workCtx, done := m.trackAccountWork(workCtx, account.ID)
+	defer done()
+	if m.accountLocked(workCtx, account.ID) {
+		m.finishProgress(account.ID, domain.MailboxSyncTriggerAutomatic)
+		return
+	}
 	continuing := task.continuing
 
 	var delay time.Duration
@@ -408,6 +414,7 @@ func (m *Manager) runRoundAccountSync(
 		cancelWeb()
 		m.observePacingFailure(workCtx, account.ID, syncErr)
 	}
+	m.reportLocked(workCtx, account.ID, syncErr)
 	markResult(account.ID, syncErr)
 	if !errors.Is(syncErr, ErrSyncPending) {
 		m.finishProgress(account.ID, domain.MailboxSyncTriggerAutomatic)

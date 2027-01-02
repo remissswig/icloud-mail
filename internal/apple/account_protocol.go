@@ -244,10 +244,8 @@ func isDeterministicBadCredentialsError(err error) bool {
 	}
 	var appleErr *Error
 	if errors.As(err, &appleErr) && appleErr != nil {
-		switch strings.TrimSpace(appleErr.ServiceCode) {
-		case "-20101", "-22406", "-20209", "-20283", "-20751":
-			return true
-		}
+		return IsInvalidCredentialsServiceCode(appleErr.ServiceCode) ||
+			IsAccountLockedServiceCode(appleErr.ServiceCode) || strings.TrimSpace(appleErr.ServiceCode) == "-20283"
 	}
 	return false
 }
@@ -551,13 +549,23 @@ func (c *Client) SignInAccount(ctx context.Context, appleID, password string, re
 	defer func() {
 		password = ""
 	}()
-	s, pending, err := c.signInAccountAttempt(ctx, appleID, password, region, previous)
-	if err == nil || pending || ctx.Err() != nil || previous == nil || len(previous.Cookies) == 0 ||
-		!strings.EqualFold(previous.AppleID, s.AppleID) || !accountCookieRejected(err) {
+	var inAuthStage bool
+	s, pending, err := c.signInAccountAttempt(ctx, appleID, password, region, previous, &inAuthStage)
+	if err == nil || pending || ctx.Err() != nil || previous == nil || !strings.EqualFold(previous.AppleID, s.AppleID) {
 		return s, pending, err
 	}
-	delay := 200 * time.Millisecond
-	if n, randomErr := cryptorand.Int(cryptorand.Reader, big.NewInt(201)); randomErr == nil {
+	clean := &AccountSession{AppleID: previous.AppleID, Region: previous.Region, CountryCode: previous.CountryCode}
+	var delay time.Duration
+	switch {
+	case len(previous.Cookies) > 0 && accountCookieRejected(err):
+		clean.TrustToken = previous.TrustToken
+		delay = 200 * time.Millisecond
+	case inAuthStage && (len(previous.Cookies) > 0 || strings.TrimSpace(previous.TrustToken) != "") && accountSessionConflict(err):
+		delay = 500 * time.Millisecond
+	default:
+		return s, pending, err
+	}
+	if n, randomErr := cryptorand.Int(cryptorand.Reader, big.NewInt(delay.Milliseconds()+1)); randomErr == nil {
 		delay += time.Duration(n.Int64()) * time.Millisecond
 	}
 	timer := time.NewTimer(delay)
@@ -567,8 +575,14 @@ func (c *Client) SignInAccount(ctx context.Context, appleID, password string, re
 		return s, false, ctx.Err()
 	case <-timer.C:
 	}
-	clean := &AccountSession{AppleID: previous.AppleID, Region: previous.Region, CountryCode: previous.CountryCode, TrustToken: previous.TrustToken}
-	return c.signInAccountAttempt(ctx, appleID, password, region, clean)
+	return c.signInAccountAttempt(ctx, appleID, password, region, clean, &inAuthStage)
+}
+
+func accountSessionConflict(err error) bool {
+	e, ok := err.(*Error)
+	return ok && e != nil && e.StatusCode == http.StatusBadRequest && e.Kind == ErrService && e.RetryAfter == 0 && e.Err == nil &&
+		ClassifyServiceCode(e.ServiceCode) == ServiceCodeSessionConflict && !IsRateLimited(err) &&
+		!errors.Is(err, ErrTermsRequired) && !errors.Is(err, ErrAuthentication)
 }
 
 func accountCookieRejected(err error) bool {
@@ -583,7 +597,8 @@ func accountCookieRejected(err error) bool {
 	return false
 }
 
-func (c *Client) signInAccountAttempt(ctx context.Context, appleID, password string, region Region, previous *AccountSession) (AccountSession, bool, error) {
+func (c *Client) signInAccountAttempt(ctx context.Context, appleID, password string, region Region, previous *AccountSession, inAuthStage *bool) (AccountSession, bool, error) {
+	*inAuthStage = false
 	if region == "" {
 		region = RegionGlobal
 	}
@@ -634,6 +649,8 @@ func (c *Client) signInAccountAttempt(ctx context.Context, appleID, password str
 	h.Set("Sec-Fetch-Dest", "iframe")
 	h.Set("Sec-Fetch-Mode", "navigate")
 	h.Set("Sec-Fetch-Site", computeSecFetchSite(accountPortal+"/", accountAuth))
+	// Portal warm-up and post-login management errors must not restart IDMSA.
+	*inAuthStage = true
 	r, err = c.accountCall(ctx, &s, http.MethodGet, accountAuth+"/authorize/signin?"+q.Encode(), nil, h, false)
 	if err != nil {
 		return s, false, err
@@ -711,10 +728,11 @@ func (c *Client) signInAccountAttempt(ctx context.Context, appleID, password str
 	}
 	if err != nil {
 		if r.status == 401 || r.status == 403 {
-			return s, false, accountResponseError(r, ErrAuthentication)
+			return s, false, accountResponseError(r, completeSignInAuthKind(r.body))
 		}
 		return s, false, err
 	}
+	*inAuthStage = false
 	if r.status == 409 {
 		var initial *WebVerification
 		if len(r.body) > 0 {

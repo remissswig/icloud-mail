@@ -37,6 +37,59 @@ func (s *Store) GetAccountAutoLoginConfig(ctx context.Context, accountID int64) 
 	return scanAutoLoginConfig(s.queryRowContext(ctx, `SELECT `+autoLoginConfigColumns+` FROM account_auto_login_configs WHERE account_id = ?`, accountID))
 }
 
+// ListAccountAutoLoginConfigsByIDs fetches auto-login configs for a batch of
+// accounts in chunked IN queries to avoid N+1 lookups on candidate/list views.
+func (s *Store) ListAccountAutoLoginConfigsByIDs(ctx context.Context, accountIDs []int64) (map[int64]domain.AccountAutoLoginConfig, error) {
+	result := make(map[int64]domain.AccountAutoLoginConfig, len(accountIDs))
+	if len(accountIDs) == 0 {
+		return result, nil
+	}
+	seen := make(map[int64]struct{}, len(accountIDs))
+	unique := make([]int64, 0, len(accountIDs))
+	for _, id := range accountIDs {
+		if id <= 0 {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		unique = append(unique, id)
+	}
+	if len(unique) == 0 {
+		return result, nil
+	}
+	const chunkSize = 400
+	for start := 0; start < len(unique); start += chunkSize {
+		end := min(start+chunkSize, len(unique))
+		chunk := unique[start:end]
+		placeholders := make([]string, len(chunk))
+		args := make([]any, len(chunk))
+		for i, id := range chunk {
+			placeholders[i] = "?"
+			args[i] = id
+		}
+		rows, err := s.queryContext(ctx, `SELECT `+autoLoginConfigColumns+` FROM account_auto_login_configs WHERE account_id IN (`+strings.Join(placeholders, ",")+`)`, args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			cfg, scanErr := scanAutoLoginConfig(rows)
+			if scanErr != nil {
+				_ = rows.Close()
+				return nil, scanErr
+			}
+			result[cfg.AccountID] = cfg
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		_ = rows.Close()
+	}
+	return result, nil
+}
+
 // UpdateAccountAutoLoginConfig changes only automatic login settings, preserving
 // mailbox cursors, sessions and account revisions. Revision prevents stale edits.
 func (s *Store) UpdateAccountAutoLoginConfig(ctx context.Context, config domain.AccountAutoLoginConfig) error {
@@ -260,6 +313,7 @@ func (s *Store) RequestAccountAutoLoginDemand(ctx context.Context, accountID, re
 	if err := s.txQueryRowContext(ctx, tx, `SELECT EXISTS(SELECT 1 FROM account_auto_login_configs c
 		JOIN accounts a ON a.id = c.account_id WHERE c.account_id = ? AND c.revision = ?
 		AND c.enabled = TRUE AND a.enabled = TRUE
+  AND NOT EXISTS(SELECT 1 FROM account_risk_states rs WHERE rs.account_id=a.id AND rs.state='frozen_locked')
 		AND COALESCE((SELECT mailbox_type FROM account_mailbox_settings WHERE account_id = a.id), 'icloud') = 'icloud')`, accountID, revision).Scan(&eligible); err != nil {
 		return err
 	}
@@ -361,8 +415,9 @@ func (s *Store) SaveAccountAutoLoginState(ctx context.Context, state domain.Acco
 	if err := s.txQueryRowContext(ctx, tx, `SELECT EXISTS(SELECT 1 FROM account_auto_login_configs c
 		JOIN accounts a ON a.id = c.account_id WHERE c.account_id = ? AND c.revision = ?
 		AND c.enabled = TRUE AND a.enabled = TRUE
+  AND (EXISTS(SELECT 1 FROM account_risk_states rs WHERE rs.account_id=a.id AND rs.state='frozen_locked')) = ?
 		AND COALESCE((SELECT mailbox_type FROM account_mailbox_settings WHERE account_id = a.id), 'icloud') = 'icloud')`,
-		state.AccountID, state.ConfigRevision).Scan(&eligible); err != nil {
+		state.AccountID, state.ConfigRevision, state.LastErrorCode == "APPLE_ACCOUNT_LOCKED").Scan(&eligible); err != nil {
 		return err
 	}
 	if !eligible {
@@ -375,11 +430,14 @@ func (s *Store) SaveAccountAutoLoginState(ctx context.Context, state domain.Acco
 		status = excluded.status, failures = excluded.failures, last_error_code = excluded.last_error_code,
 		last_attempt_at = excluded.last_attempt_at, last_success_at = excluded.last_success_at, next_attempt_at = excluded.next_attempt_at,
 		demanded_at = CASE
+   WHEN excluded.last_error_code='APPLE_ACCOUNT_LOCKED' THEN NULL
 			WHEN excluded.demanded_at IS NOT NULL AND (account_auto_login_states.demanded_at IS NULL OR account_auto_login_states.demanded_at < excluded.demanded_at)
 			THEN excluded.demanded_at
 			WHEN excluded.demanded_at IS NULL AND excluded.status = 'authenticated'
 				AND excluded.last_success_at IS NOT NULL
 				AND (account_auto_login_states.demanded_at IS NULL OR account_auto_login_states.demanded_at <= excluded.last_success_at)
+			THEN NULL
+			WHEN excluded.demanded_at IS NULL AND excluded.status = 'idle' AND excluded.last_error_code = '' AND account_auto_login_states.status = 'needs_action'
 			THEN NULL
 			ELSE account_auto_login_states.demanded_at
 		END`,
@@ -389,6 +447,75 @@ func (s *Store) SaveAccountAutoLoginState(ctx context.Context, state domain.Acco
 		return err
 	}
 	return tx.Commit()
+}
+
+// HealAccountAutoLoginStateIfMatched atomically updates a channel state only
+// when the account/config remains eligible and the stored row still matches
+// expected, preventing stale self-heal writes from clobbering concurrent state
+// transitions or fresh demands.
+func (s *Store) HealAccountAutoLoginStateIfMatched(ctx context.Context, expected, next domain.AccountAutoLoginState) (bool, error) {
+	if !validAutoLoginChannel(expected.Channel) || expected.Channel != next.Channel ||
+		expected.AccountID <= 0 || expected.AccountID != next.AccountID ||
+		expected.ConfigRevision <= 0 || expected.ConfigRevision != next.ConfigRevision ||
+		next.Failures < 0 || strings.TrimSpace(next.Status) == "" ||
+		strings.ContainsRune(next.Status, 0) || strings.ContainsRune(next.LastErrorCode, 0) {
+		return false, ErrInvalidAutoLoginState
+	}
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{})
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := s.lockAccountVersionForUpdate(ctx, tx, expected.AccountID); err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return false, nil
+		}
+		return false, err
+	}
+	var eligible bool
+	if err := s.txQueryRowContext(ctx, tx, `SELECT EXISTS(SELECT 1 FROM account_auto_login_configs c
+		JOIN accounts a ON a.id = c.account_id WHERE c.account_id = ? AND c.revision = ?
+		AND c.enabled = TRUE AND a.enabled = TRUE
+		AND NOT EXISTS(SELECT 1 FROM account_risk_states rs WHERE rs.account_id = a.id AND rs.state = 'frozen_locked')
+		AND COALESCE((SELECT mailbox_type FROM account_mailbox_settings WHERE account_id = a.id), 'icloud') = 'icloud')`,
+		expected.AccountID, expected.ConfigRevision).Scan(&eligible); err != nil {
+		return false, err
+	}
+	if !eligible {
+		return false, nil
+	}
+	current, err := scanAutoLoginState(s.txQueryRowContext(ctx, tx, `SELECT `+autoLoginStateColumns+` FROM account_auto_login_states WHERE account_id = ? AND channel = ?`,
+		expected.AccountID, expected.Channel))
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if !sameAccountAutoLoginState(current, expected) {
+		return false, nil
+	}
+	res, err := s.txExecContext(ctx, tx, `UPDATE account_auto_login_states
+		SET status = ?, failures = ?, last_error_code = ?, last_attempt_at = ?, last_success_at = ?, next_attempt_at = ?, demanded_at = ?
+		WHERE account_id = ? AND channel = ? AND config_revision = ?`,
+		next.Status, next.Failures, next.LastErrorCode,
+		nullableTimestamp(next.LastAttemptAt), nullableTimestamp(next.LastSuccessAt),
+		nullableTimestamp(next.NextAttemptAt), nullableTimestamp(next.DemandedAt),
+		expected.AccountID, expected.Channel, expected.ConfigRevision)
+	if err != nil {
+		return false, err
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	if affected == 0 {
+		return false, nil
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 const autoLoginRegionQuery = `SELECT c.account_id, c.revision, c.region, a.email, COALESCE(a.apple_login_id,''),

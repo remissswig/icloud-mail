@@ -5,8 +5,15 @@ import { normalizeUnifiedVerificationMeta } from "./shared.js";
 import { normalizeFamilySnapshot } from "./nativeFamilyNormalizers.js";
 import { normalizeFamilyCapabilities } from "../../components/family/familyCapabilities.js";
 
+const STORE_BALANCE_SCHEMA = {
+  balanceDisplay: F.str(""),
+  balanceKnown: F.bool(false),
+  balanceObservedAt: F.isoDate(null),
+};
+
 const STORE_SESSION_SCHEMA = {
   status: F.nonEmpty("not_configured"),
+  ...STORE_BALANCE_SCHEMA,
   storeFront: F.str(""),
   currency: F.str(""),
   pod: F.str(""),
@@ -60,6 +67,7 @@ const STORAGE_SCHEMA = {
   usedBytes: F.int(0),
   availableBytes: F.int(0),
   paidBytes: F.int(0),
+  overQuota: F.bool(false),
   planEndpointAvailable: F.bool(false),
   error: F.str(""),
 };
@@ -83,6 +91,11 @@ export function normalizeICloudPlusOverview(raw = {}) {
       "",
   ).trim();
   const rawActions = firstDefined(source, "available_actions", "availableActions", "AvailableActions");
+  const storeSession = normalizeStoreSession(firstDefined(source, "store_session", "storeSession", "StoreSession"));
+  const connected = storeSession.status === "authenticated";
+  const balance = connected
+    ? normalizeRecord(source, STORE_BALANCE_SCHEMA, { fallback: storeSession })
+    : normalizeRecord({}, STORE_BALANCE_SCHEMA);
 
   const subscription = normalizeRecord(subRaw, {
     checked: F.bool(false),
@@ -118,7 +131,10 @@ export function normalizeICloudPlusOverview(raw = {}) {
         items: F.arr(normalizeICloudPlusPlan),
         error: F.str(""),
       }),
-    storeSession: F.fn((v) => normalizeStoreSession(v || {})),
+    storeSession: () => (connected ? storeSession : { ...storeSession, ...balance }),
+    balanceDisplay: () => balance.balanceDisplay,
+    balanceKnown: () => balance.balanceKnown,
+    balanceObservedAt: () => balance.balanceObservedAt,
     subscription: () => subscription,
     hasServerAvailableActions: () => Array.isArray(rawActions),
     availableActions: () => (Array.isArray(rawActions) ? rawActions.map(String) : []),
@@ -216,6 +232,8 @@ const TRUSTED_DEVICE_SCHEMA = {
   id: F.trim(""),
   name: F.str(""),
   modelName: F.str(""),
+  deviceClass: F.trim(""),
+  iconUrl: F.trim(""),
   osVersion: F.trim(""),
   osDisplay: F.trim("").dual(),
   lastUpdated: F.trim(""),
@@ -412,6 +430,14 @@ export function normalizeAccountReadiness(raw = {}) {
     appleLoginId: F.str(""),
     receiveMode: F.nonEmpty("imap"),
     lifecycleState: F.nonEmpty("draft"),
+    riskState: F.lower("", "risk_state", "riskState"),
+    riskReasonCode: F.trim("", "risk_reason_code", "riskReasonCode"),
+    riskReasonDetail: F.trim("", "risk_reason_detail", "riskReasonDetail"),
+    accountLocked: (rawSrc, out) => {
+      const explicit = firstDefined(rawSrc, "account_locked", "accountLocked", "AccountLocked");
+      if (typeof explicit === "boolean") return explicit;
+      return String(out.lifecycleState || "").trim().toLowerCase() === "locked" || out.riskState === "frozen_locked";
+    },
     deviceGeneration: F.int(0),
     profileRevision: F.int(0),
     capabilities: () => capabilities,

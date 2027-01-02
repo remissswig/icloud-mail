@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"icloud-api/internal/apple"
+	"icloud-api/internal/applenative"
 	"icloud-api/internal/domain"
 	"icloud-api/internal/netproxy"
 	"icloud-api/internal/secure"
@@ -58,18 +59,95 @@ const (
 	explicitReconnectPollInterval = 350 * time.Millisecond
 )
 
+func isTermsUpdateProbeError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if Code(err) == CodeAccountLocked ||
+		Code(err) == CodeAccountRepairRequired ||
+		errors.Is(err, apple.ErrAccountLocked) ||
+		errors.Is(err, applenative.ErrAccountLocked) ||
+		errors.Is(err, applenative.ErrAccountRepairRequired) {
+		return false
+	}
+	var appleErr *apple.Error
+	if errors.As(err, &appleErr) && appleErr.AccountAction != nil {
+		reason := strings.ToLower(strings.TrimSpace(appleErr.AccountAction.Reason))
+		if reason != "" {
+			return reason == "terms_update"
+		}
+	}
+	return errors.Is(err, apple.ErrTermsRequired) || errors.Is(err, applenative.ErrICloudTermsStillPending)
+}
+
 func (s *Service) requestHMEConnection(ctx context.Context, adminID, accountID int64, intent domain.HMEConnectionIntent, requiredChannel string, mode hmeConnectionRequestMode) (domain.HMEConnectionInfo, error) {
+	if s.isAccountPermanentlyLocked(ctx, accountID) {
+		return domain.LockedHMEConnection(accountID), ErrHMEConnectionActionRequired
+	}
 	if !domain.ValidHMEConnectionIntent(intent) {
 		return domain.HMEConnectionInfo{}, ErrHMEConnectionIntentInvalid
 	}
 	if mode == hmeExplicitReconnect && requiredChannel == "" && intent != domain.HMEIntentWebmail {
-		if err := s.discoverNativeHMEOnDemand(ctx, accountID); errors.Is(err, apple.ErrTermsRequired) {
+		if err := s.discoverNativeHMEOnDemand(ctx, accountID); isTermsUpdateProbeError(err) {
 			x, readErr := s.readHMEConnection(ctx, accountID)
 			if readErr != nil {
 				return x.info, readErr
 			}
+			if x.info.State == "locked" {
+				return x.info, ErrHMEConnectionActionRequired
+			}
+			x.info.State = "action_required"
 			x.info.RequiredAction = &domain.HMEConnectionAction{Code: "terms_update", Message: "请先查看并确认 iCloud 条款，再重新连接隐藏邮箱"}
 			return x.info, ErrHMEConnectionActionRequired
+		}
+	}
+	if mode == hmeExplicitReconnect && intent == domain.HMEIntentConnect && requiredChannel == "" {
+		snap, readErr := s.readHMEConnection(ctx, accountID)
+		if readErr != nil {
+			return snap.info, readErr
+		}
+		needsWeb := snap.info.Channels.AppleNative.Status != StatusAuthenticated ||
+			domain.NormalizeReceiveMode(snap.account.ReceiveMode) == domain.ReceiveModeWebmail
+		if needsWeb && snap.info.Channels.ICloudWeb.Status == StatusAuthenticated {
+			row, rowErr := s.repo.GetAppleWebSession(ctx, accountID)
+			if rowErr != nil && !errors.Is(rowErr, store.ErrNotFound) {
+				return snap.info, rowErr
+			}
+			if rowErr == nil && row.Authenticated {
+				refreshState := strings.ToLower(strings.TrimSpace(row.RefreshState))
+				staleOrSuspicious := row.LastValidatedAt == nil ||
+					s.now().Sub(*row.LastValidatedAt) >= activeLegacyICloudWebKeepAliveBase ||
+					refreshState == "no_embedded_account" ||
+					refreshState == "login_required"
+				if staleOrSuspicious {
+					probeCtx, cancel := context.WithTimeout(netproxy.WithManualEgress(ctx), 8*time.Second)
+					probeErr := s.keepAliveICloudWebSession(probeCtx, accountID, nil)
+					cancel()
+					if probeErr != nil &&
+						!errors.Is(probeErr, ErrSessionExpired) &&
+						!errors.Is(probeErr, ErrLoginRequired) &&
+						!errors.Is(probeErr, ErrAccountChanged) &&
+						Code(probeErr) != CodeAccountChanged {
+						if isTermsUpdateProbeError(probeErr) {
+							x, infoErr := s.readHMEConnection(ctx, accountID)
+							if infoErr != nil {
+								return x.info, infoErr
+							}
+							if x.info.State == "locked" {
+								return x.info, ErrHMEConnectionActionRequired
+							}
+							x.info.State = "action_required"
+							x.info.RequiredAction = &domain.HMEConnectionAction{Code: "terms_update", Message: "请先查看并确认 iCloud 条款，再重新连接隐藏邮箱"}
+							return x.info, ErrHMEConnectionActionRequired
+						}
+						x, infoErr := s.readHMEConnection(ctx, accountID)
+						if infoErr != nil {
+							return snap.info, probeErr
+						}
+						return x.info, probeErr
+					}
+				}
+			}
 		}
 	}
 	var result domain.HMEConnectionInfo
@@ -79,6 +157,9 @@ func (s *Service) requestHMEConnection(ctx context.Context, adminID, accountID i
 	err := s.WithAutoLoginSettingsLock(ctx, accountID, func() error {
 		x, err := s.readHMEConnection(ctx, accountID)
 		result = x.info
+		if result.State == "locked" {
+			return ErrHMEConnectionActionRequired
+		}
 		if err != nil {
 			return err
 		}
@@ -213,7 +294,9 @@ func (s *Service) requestHMEConnection(ctx context.Context, adminID, accountID i
 			})
 		}
 		if err := repo.RequestAccountAutoLoginDemand(ctx, accountID, x.config.Revision, requests, now); err != nil {
-			if errors.Is(err, store.ErrAutoLoginConfigChanged) || errors.Is(err, store.ErrAutoLoginStateChanged) {
+			if errors.Is(err, store.ErrAutoLoginConfigChanged) ||
+				errors.Is(err, store.ErrAutoLoginStateChanged) ||
+				errors.Is(err, store.ErrInvalidAutoLoginState) {
 				return wrapError(CodeAccountChanged, ErrAccountChanged, err)
 			}
 			return err
@@ -231,6 +314,9 @@ func (s *Service) requestHMEConnection(ctx context.Context, adminID, accountID i
 		}
 		return nil
 	})
+	if result.State == "locked" {
+		return result, ErrHMEConnectionActionRequired
+	}
 	if queued {
 		if highPriorityManual {
 			s.markManualAutoLoginPriority(accountID, queuedChannels)
@@ -240,7 +326,7 @@ func (s *Service) requestHMEConnection(ctx context.Context, adminID, accountID i
 	if err == nil && queued && mode == hmeExplicitReconnect && len(queuedChannels) > 0 {
 		result, err = s.waitForExplicitHMEConnection(ctx, accountID, intent, requiredChannel, queuedChannels, result)
 	}
-	if errors.Is(err, ErrHMEConnectionActionRequired) && result.State != "partial" {
+	if errors.Is(err, ErrHMEConnectionActionRequired) && result.State != "partial" && result.State != "locked" {
 		result.State = "action_required"
 	}
 	return result, err
@@ -292,6 +378,9 @@ func (s *Service) waitForExplicitHMEConnection(
 
 	evaluate := func(x hmeConnectionSnapshot) (domain.HMEConnectionInfo, bool, error) {
 		latest = x.info
+		if latest.State == "locked" {
+			return latest, true, ErrHMEConnectionActionRequired
+		}
 		if hmeChannelsAuthenticated(latest, channels) && s.hmeConnectionSatisfies(latest, intent, requiredChannel) {
 			return latest, true, nil
 		}

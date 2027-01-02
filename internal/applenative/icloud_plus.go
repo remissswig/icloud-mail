@@ -70,12 +70,20 @@ var (
 type StorageInfo struct {
 	MemberUsage           []domain.FamilyMemberUsage `json:"member_usage,omitempty"`
 	Available             bool                       `json:"available"`
+	OverQuota             bool                       `json:"over_quota,omitempty"`
 	TotalBytes            uint64                     `json:"total_bytes"`
 	UsedBytes             uint64                     `json:"used_bytes"`
 	AvailableBytes        uint64                     `json:"available_bytes"`
 	PaidBytes             uint64                     `json:"paid_bytes"`
 	PlanEndpointAvailable bool                       `json:"plan_endpoint_available"`
 	Error                 string                     `json:"error,omitempty"`
+}
+
+// IsFull reports whether iCloud storage is full/over-quota.
+// It avoids treating legacy snapshots that omit AvailableBytes as full unless
+// OverQuota is explicitly set or UsedBytes reaches TotalBytes.
+func (s StorageInfo) IsFull() bool {
+	return s.Available && (s.OverQuota || (s.TotalBytes > 0 && s.UsedBytes >= s.TotalBytes))
 }
 
 type StoragePlan struct {
@@ -102,6 +110,7 @@ type StorageClient struct {
 	http           *http.Client
 	session        domain.NativeSessionSecrets
 	headers        map[string]string
+	headerSource   func(context.Context) (map[string]string, error)
 	endpoints      map[string]string
 	settingsLoaded bool
 }
@@ -114,6 +123,34 @@ func NewStorageClient(transport http.RoundTripper, timeout time.Duration, sessio
 		}
 	}
 	return &StorageClient{http: nativeHTTPClient(transport, timeout, false), session: session, headers: headers, endpoints: endpoints}
+}
+
+// SetHeaderSource configures an optional per-hop Anisette header source so each
+// outbound storage request and retry uses fresh one-time Anisette headers.
+func (c *StorageClient) SetHeaderSource(source func(context.Context) (map[string]string, error)) {
+	if c != nil {
+		c.headerSource = source
+	}
+}
+
+func (c *StorageClient) requestHeaders(ctx context.Context) (map[string]string, error) {
+	if c.headerSource == nil {
+		return c.headers, nil
+	}
+	fresh, err := c.headerSource(ctx)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if errors.Is(err, ErrAnisetteFailed) {
+			return nil, err
+		}
+		return nil, fmt.Errorf("%w: %v", ErrAnisetteFailed, err)
+	}
+	if len(fresh) == 0 {
+		return c.headers, nil
+	}
+	return mergeFreshAnisetteIntoHeaders(c.headers, fresh), nil
 }
 
 func (c *StorageClient) Close() { c.http.CloseIdleConnections() }
@@ -208,6 +245,79 @@ func plusAmount(value any) (uint64, bool) {
 	default:
 		return 0, false
 	}
+}
+
+func plusBool(value any) bool {
+	switch v := value.(type) {
+	case bool:
+		return v
+	case int:
+		return v != 0
+	case int32:
+		return v != 0
+	case int64:
+		return v != 0
+	case uint:
+		return v != 0
+	case uint32:
+		return v != 0
+	case uint64:
+		return v != 0
+	case float64:
+		return !math.IsNaN(v) && !math.IsInf(v, 0) && v != 0
+	case json.Number:
+		return plusBool(v.String())
+	case string:
+		switch strings.ToLower(strings.TrimSpace(v)) {
+		case "1", "true", "yes":
+			return true
+		default:
+			return false
+		}
+	default:
+		return false
+	}
+}
+
+// plusAvailableAmount parses Apple's total_available byte field. When an account
+// exceeds its storage quota, Apple may return 0 or a negative signed integer;
+// negative values are clamped to 0 and reported via overQuota=true.
+func plusAvailableAmount(value any) (amount uint64, overQuota bool, ok bool) {
+	if v, valid := plusAmount(value); valid {
+		return v, false, true
+	}
+	switch n := value.(type) {
+	case int64:
+		if n < 0 {
+			return 0, true, true
+		}
+	case int:
+		if n < 0 {
+			return 0, true, true
+		}
+	case int32:
+		if n < 0 {
+			return 0, true, true
+		}
+	case float64:
+		if !math.IsNaN(n) && !math.IsInf(n, 0) && n < 0 && math.Trunc(n) == n {
+			return 0, true, true
+		}
+	case json.Number:
+		return plusAvailableAmount(n.String())
+	case string:
+		trimmed := strings.TrimSpace(n)
+		if trimmed == "" {
+			return 0, false, false
+		}
+		if v, err := strconv.ParseInt(trimmed, 10, 64); err == nil && v < 0 {
+			return 0, true, true
+		}
+		if f, err := strconv.ParseFloat(trimmed, 64); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) && f < 0 && math.Trunc(f) == f {
+			return 0, true, true
+		}
+	}
+	return 0, false, false
 }
 
 func plusDSID(value any) string {
@@ -367,15 +477,42 @@ func plusText(value any) string {
 	return result
 }
 
+func plusReadWithBuilder(ctx context.Context, client *http.Client, idempotent bool, buildReq func() (*http.Request, error)) ([]byte, http.Header, int, error) {
+	var buildErr error
+	resp, err := doNativeWithTransientRetry(ctx, client, idempotent, func() (*http.Request, error) {
+		buildErr = nil
+		req, err := buildReq()
+		if err != nil {
+			buildErr = err
+			return nil, err
+		}
+		return req, nil
+	})
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, nil, 0, ctx.Err()
+		}
+		if buildErr != nil {
+			return nil, nil, 0, buildErr
+		}
+		return nil, nil, 0, ErrUpstreamService
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxPlusBody+1))
+	if err != nil || len(body) > maxPlusBody {
+		clear(body)
+		return nil, resp.Header, resp.StatusCode, ErrUpstreamService
+	}
+	return body, resp.Header, resp.StatusCode, nil
+}
+
 func plusRead(client *http.Client, req *http.Request) ([]byte, http.Header, int, error) {
 	ctx := req.Context()
 	idempotent := req.Method == http.MethodGet || req.Method == http.MethodHead
 	canReplay := req.Body == nil || req.GetBody != nil
-	var resp *http.Response
-	var err error
 	if canReplay {
 		attempt := 0
-		resp, err = doNativeWithTransientRetry(ctx, client, idempotent, func() (*http.Request, error) {
+		return plusReadWithBuilder(ctx, client, idempotent, func() (*http.Request, error) {
 			attempt++
 			if attempt == 1 {
 				return req, nil
@@ -390,9 +527,8 @@ func plusRead(client *http.Client, req *http.Request) ([]byte, http.Header, int,
 			}
 			return cloned, nil
 		})
-	} else {
-		resp, err = client.Do(req)
 	}
+	resp, err := client.Do(req)
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, nil, 0, ctx.Err()
@@ -412,51 +548,74 @@ func (c *StorageClient) request(ctx context.Context, method, endpoint string, st
 	if numericDSID(c.session.DSID) == "" || c.session.ADSID == "" || c.session.MMEAuthToken == "" {
 		return nil, nil, 0, ErrNativeSessionExpired
 	}
-	req, err := http.NewRequestWithContext(ctx, method, endpoint, nil)
-	if err != nil {
-		return nil, nil, 0, ErrUpstreamService
-	}
-	for _, key := range []string{"X-Apple-MD", "X-Apple-MD-M", "X-Apple-MD-RINFO", "X-Apple-I-MD", "X-Apple-I-MD-M", "X-Apple-I-MD-RINFO", "X-Apple-I-MD-LU", "X-Apple-I-Client-Time", "X-Apple-I-TimeZone", "X-Apple-Locale", "X-Apple-I-SRL-NO", "X-MMe-Device-Id", "X-MMe-Client-Info", "X-Apple-Requested-Partition"} {
-		if value := lookupFamilyHeader(c.headers, key); value != "" {
-			if strings.EqualFold(key, "X-MMe-Client-Info") {
-				value = normalizeGSAClientInfo(value)
+	idempotent := method == http.MethodGet || method == http.MethodHead
+	body, header, status, err := plusReadWithBuilder(ctx, c.http, idempotent, func() (*http.Request, error) {
+		reqHeaders, hErr := c.requestHeaders(ctx)
+		if hErr != nil {
+			return nil, hErr
+		}
+		req, reqErr := http.NewRequestWithContext(ctx, method, endpoint, nil)
+		if reqErr != nil {
+			return nil, ErrUpstreamService
+		}
+		for _, key := range []string{"X-Apple-MD", "X-Apple-MD-M", "X-Apple-MD-RINFO", "X-Apple-MD-LU", "X-Apple-I-MD", "X-Apple-I-MD-M", "X-Apple-I-MD-RINFO", "X-Apple-I-MD-LU", "X-Apple-I-Client-Time", "X-Apple-I-TimeZone", "X-Apple-Locale", "X-Apple-I-SRL-NO", "X-MMe-Device-Id", "X-MMe-Client-Info", "X-Apple-Requested-Partition"} {
+			if value := lookupFamilyHeader(reqHeaders, key); value != "" {
+				if strings.EqualFold(key, "X-MMe-Client-Info") {
+					value = normalizeGSAClientInfo(value)
+				}
+				req.Header.Set(key, value)
 			}
-			req.Header.Set(key, value)
 		}
-	}
-	req.Header.Set("X-Apple-ADSID", c.session.ADSID)
-	persona := devicePersonaFromHeaders(c.headers)
-	ua := persona.HardwareProfile.HelperUserAgent
-	req.Header.Set("User-Agent", ua)
-	if storefront {
-		if suffix := providerNetworkUA.FindStringSubmatch(ua); len(suffix) == 2 {
-			ua = "com.apple.iCloudSettings/1.0 " + suffix[1]
+		for _, pair := range [][2]string{{"X-Apple-MD", "X-Apple-I-MD"}, {"X-Apple-MD-M", "X-Apple-I-MD-M"}, {"X-Apple-MD-RINFO", "X-Apple-I-MD-RINFO"}, {"X-Apple-MD-LU", "X-Apple-I-MD-LU"}} {
+			if value := lookupFamilyHeader(reqHeaders, pair[0]); value != "" {
+				req.Header.Set(pair[0], value)
+			} else if value := lookupFamilyHeader(reqHeaders, pair[1]); value != "" {
+				req.Header.Set(pair[0], value)
+			}
 		}
+		if req.URL != nil {
+			host := strings.ToLower(req.URL.Hostname())
+			if host == "icloud.com.cn" || strings.HasSuffix(host, ".icloud.com.cn") ||
+				host == "apple.com.cn" || strings.HasSuffix(host, ".apple.com.cn") {
+				req.Header.Set("X-Apple-Requested-Partition", "1")
+			} else if req.Header.Get("X-Apple-Requested-Partition") == "1" {
+				req.Header.Del("X-Apple-Requested-Partition")
+			}
+		}
+		req.Header.Set("X-Apple-ADSID", c.session.ADSID)
+		persona := devicePersonaFromHeaders(reqHeaders)
+		ua := persona.HardwareProfile.HelperUserAgent
 		req.Header.Set("User-Agent", ua)
-		req.Header.Set("Accept", "text/html, application/xhtml+xml")
-		req.Header.Set("Accept-Language", persona.Route.Language)
-		req.Header.Set("X-Mme-Timezone", persona.Route.Timezone)
-		if token := c.session.GSTokens[TokenStorageBuy]; token != "" {
-			req.Header.Set("X-Apple-GS-Token", base64.StdEncoding.EncodeToString([]byte(c.session.ADSID+":"+token)))
+		if storefront {
+			if suffix := providerNetworkUA.FindStringSubmatch(ua); len(suffix) == 2 {
+				ua = "com.apple.iCloudSettings/1.0 " + suffix[1]
+			}
+			req.Header.Set("User-Agent", ua)
+			req.Header.Set("Accept", "text/html, application/xhtml+xml")
+			req.Header.Set("Accept-Language", persona.Route.Language)
+			req.Header.Set("X-Mme-Timezone", persona.Route.Timezone)
+			if token := c.session.GSTokens[TokenStorageBuy]; token != "" {
+				req.Header.Set("X-Apple-GS-Token", base64.StdEncoding.EncodeToString([]byte(c.session.ADSID+":"+token)))
+			}
+		} else {
+			req.SetBasicAuth(c.session.DSID, c.session.MMEAuthToken)
+			req.Header.Set("Accept", "application/x-plist, application/json")
+			req.Header.Set("X-MMe-Language", primaryLanguage(persona.Route.Language))
+			if country := lookupFamilyHeader(reqHeaders, "X-Apple-I-Country"); country != "" {
+				req.Header.Set("X-MMe-Country", country)
+			} else if country := c.session.ServiceDataURLs["nativeCountry"]; country != "" {
+				req.Header.Set("X-MMe-Country", country)
+			}
 		}
-	} else {
-		req.SetBasicAuth(c.session.DSID, c.session.MMEAuthToken)
-		req.Header.Set("Accept", "application/x-plist, application/json")
-		req.Header.Set("X-MMe-Language", primaryLanguage(persona.Route.Language))
-		if country := lookupFamilyHeader(c.headers, "X-Apple-I-Country"); country != "" {
-			req.Header.Set("X-MMe-Country", country)
-		} else if country := c.session.ServiceDataURLs["nativeCountry"]; country != "" {
-			req.Header.Set("X-MMe-Country", country)
-		}
-	}
-	body, header, status, err := plusRead(c.http, req)
+		return req, nil
+	})
 	if status == http.StatusTooManyRequests {
 		clear(body)
 		return nil, header, status, retryError(ErrRateLimited, header)
 	}
 	if status == http.StatusUnauthorized || status == http.StatusForbidden || status == http.StatusMisdirectedRequest || status == 450 {
 		clear(body)
-		return nil, header, status, ErrNativeSessionExpired
+		return nil, header, status, &nativeHTTPAuthError{statusCode: status}
 	}
 	return body, header, status, err
 }
@@ -557,16 +716,18 @@ func (c *StorageClient) FetchStorageInfo(ctx context.Context) (StorageInfo, erro
 	quota := plusMap(storage["quota_info_in_bytes"])
 	total, totalOK := plusAmount(quota["total_quota"])
 	used, usedOK := plusAmount(quota["total_used"])
-	available, availableOK := plusAmount(quota["total_available"])
+	available, availNegative, availableOK := plusAvailableAmount(quota["total_available"])
 	if !(totalOK && usedOK && availableOK) {
 		return StorageInfo{}, ErrStorageUnavailable
 	}
+	quotaStatus := plusMap(doc["quota_status"])
+	overQuota := plusBool(quotaStatus["over_quota"]) || plusBool(quota["over_quota"]) || availNegative || (total > 0 && (available == 0 || used >= total))
 	paid, _ := plusAmount(plusMap(storage["storage_info_in_bytes"])["commerce_storage_in_bytes"])
 	_, hasPlan := c.resolve(c.endpoints["storagePlanURL"])
 	if !hasPlan {
 		_, hasPlan = c.resolve(c.endpoints["quotaUpdateURL"])
 	}
-	return StorageInfo{Available: true, TotalBytes: total, UsedBytes: used, AvailableBytes: available, PaidBytes: paid, PlanEndpointAvailable: hasPlan, MemberUsage: familyQuotaMemberUsage(doc)}, nil
+	return StorageInfo{Available: true, OverQuota: overQuota, TotalBytes: total, UsedBytes: used, AvailableBytes: available, PaidBytes: paid, PlanEndpointAvailable: hasPlan, MemberUsage: familyQuotaMemberUsage(doc)}, nil
 }
 
 var storageStoreMarkets = map[string]struct{ currency, storefront string }{

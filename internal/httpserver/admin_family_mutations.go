@@ -85,7 +85,7 @@ func (s *Server) writeFamilyMutation(c *gin.Context, id int64, action string, st
 	s.audit(c, &admin.AdminID, admin.Username, action, "account", strconv.FormatInt(id, 10), outcome, meta)
 	if err != nil {
 		if errors.Is(err, applefamily.ErrStoreCredentialsRequired) {
-			writeAdminAPIError(c, http.StatusConflict, "STORE_CREDENTIALS_REQUIRED", "目标子号未保存自动登录凭据，请手动输入一次子号密码")
+			writeAdminAPIError(c, http.StatusConflict, "STORE_CREDENTIALS_REQUIRED", "目标账号未保存 Apple 登录密码，请先在账号编辑中保存密码或手动输入一次密码")
 			return
 		}
 		if s.writeGSAAuthDiagnosticError(c, action, err, "") {
@@ -286,6 +286,25 @@ func (s *Server) adminAPIFamilyCandidates(c *gin.Context) {
 	if err != nil {
 		s.adminFamilyRefreshError(c, err)
 		return
+	}
+	if len(result.Candidates) > 0 && s.store != nil {
+		ids := make([]int64, 0, len(result.Candidates))
+		for _, cand := range result.Candidates {
+			if cand.AccountID > 0 {
+				ids = append(ids, cand.AccountID)
+			}
+		}
+		counts, countErr := s.store.AliasCountPairsByAccountIDs(c.Request.Context(), ids)
+		if countErr != nil {
+			s.writeAdminAPIInternalError(c, countErr)
+			return
+		}
+		for i := range result.Candidates {
+			if pair, ok := counts[result.Candidates[i].AccountID]; ok {
+				result.Candidates[i].AliasCount = pair[0]
+				result.Candidates[i].DisabledAliasCount = pair[1]
+			}
+		}
 	}
 	writeAdminAPIData(c, http.StatusOK, result)
 }

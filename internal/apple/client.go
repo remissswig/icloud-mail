@@ -319,40 +319,26 @@ func (c *Client) SignIn(ctx context.Context, appleID, password string, region Re
 		password = ""
 	}()
 	result, needsTwoFactor, err = c.signInAttempt(ctx, appleID, password, region, previous)
-	if err != nil && ctx.Err() == nil && previous != nil && (len(previous.Cookies) > 0 || strings.TrimSpace(previous.TrustToken) != "") {
-		shouldRetryStale := func(e error) bool {
-			var appleErr *Error
-			if !errors.As(e, &appleErr) || appleErr == nil {
-				return false
-			}
-			if isDeterministicBadCredentialsError(e) || IsRateLimited(e) || errors.Is(e, ErrTermsRequired) {
-				return false
-			}
-			return appleErr.StatusCode == http.StatusBadRequest ||
-				(appleErr.Op == "exchange Apple session token" && appleErr.StatusCode == http.StatusMisdirectedRequest)
-		}
-		if shouldRetryStale(err) {
-			baseClean := Session{
-				AppleID:     previous.AppleID,
-				Region:      previous.Region,
-				CountryCode: previous.CountryCode,
-				ClientID:    previous.ClientID,
-			}
-			if _, setupRegion, ok := normalizeSetupServiceURL(previous.SetupServiceURL); ok && (previous.Region == "" || setupRegion == previous.Region) {
-				baseClean.SetupServiceURL = previous.SetupServiceURL
-			}
-			if len(previous.Cookies) > 0 && strings.TrimSpace(previous.TrustToken) != "" {
-				withTrust := baseClean
-				withTrust.TrustToken = previous.TrustToken
-				result, needsTwoFactor, err = c.signInAttempt(ctx, appleID, password, region, &withTrust)
-				if err == nil || ctx.Err() != nil || !shouldRetryStale(err) {
-					return result, needsTwoFactor, err
-				}
-			}
-			return c.signInAttempt(ctx, appleID, password, region, &baseClean)
-		}
+	if err == nil || ctx.Err() != nil || previous == nil || (len(previous.Cookies) == 0 && strings.TrimSpace(previous.TrustToken) == "") {
+		return result, needsTwoFactor, err
 	}
-	return result, needsTwoFactor, err
+	var upstream *Error
+	if !errors.As(err, &upstream) || upstream == nil || upstream.RetryAfter > 0 ||
+		isDeterministicBadCredentialsError(err) || IsRateLimited(err) || errors.Is(err, ErrTermsRequired) {
+		return result, needsTwoFactor, err
+	}
+	exchangeRejected := upstream.Op == "exchange Apple session token" && upstream.StatusCode == http.StatusMisdirectedRequest
+	if upstream.StatusCode != http.StatusBadRequest && !exchangeRejected {
+		return result, needsTwoFactor, err
+	}
+	clean := Session{AppleID: previous.AppleID, Region: previous.Region, CountryCode: previous.CountryCode, ClientID: previous.ClientID}
+	if _, setupRegion, ok := normalizeSetupServiceURL(previous.SetupServiceURL); ok && (previous.Region == "" || setupRegion == previous.Region) {
+		clean.SetupServiceURL = previous.SetupServiceURL
+	}
+	if !exchangeRejected && len(previous.Cookies) > 0 && strings.TrimSpace(previous.TrustToken) != "" {
+		clean.TrustToken = previous.TrustToken
+	}
+	return c.signInAttempt(ctx, appleID, password, region, &clean)
 }
 
 func (c *Client) signInAttempt(ctx context.Context, appleID, password string, region Region, previous *Session) (result Session, needsTwoFactor bool, err error) {
@@ -384,12 +370,12 @@ func (c *Client) signInAttempt(ctx context.Context, appleID, password string, re
 	result.AppleID = appleID
 	result.FrameID, err = c.newUUID()
 	if err != nil {
-		return result, false, operationError("sign in", ErrAuthentication, 0, err)
+		return result, false, operationError("sign in", ErrService, 0, err)
 	}
 	if result.ClientID == "" {
 		result.ClientID, err = c.newUUID()
 		if err != nil {
-			return result, false, operationError("sign in", ErrAuthentication, 0, err)
+			return result, false, operationError("sign in", ErrService, 0, err)
 		}
 	}
 
@@ -546,7 +532,7 @@ func (c *Client) Validate(ctx context.Context, session Session) (result Session,
 	account, err := op.validate(ctx)
 	op.persist(&result)
 	var upstream *Error
-	if errors.As(err, &upstream) && upstream.StatusCode == http.StatusMisdirectedRequest && session.SessionToken != "" && !IsRateLimited(err) && !errors.Is(err, ErrTermsRequired) {
+	if errors.Is(err, ErrInvalidSession) && errors.As(err, &upstream) && upstream.StatusCode == http.StatusMisdirectedRequest && session.SessionToken != "" && !IsRateLimited(err) && !errors.Is(err, ErrTermsRequired) {
 		// A rejected Web cookie does not prove the trusted session token expired.
 		// Exchange that checkpoint once; never repeat SRP, 2FA or an HME mutation.
 		checkpoint := session
@@ -1299,7 +1285,7 @@ func (op *operation) authorize(ctx context.Context) error {
 		return err
 	}
 	if response.status != http.StatusOK {
-		return response.operationError("initialize sign in", ErrAuthentication, nil)
+		return response.operationError("initialize sign in", ErrService, nil)
 	}
 	op.captureHashcash(response.header)
 	return nil
@@ -1327,11 +1313,11 @@ func (op *operation) authenticateSRP(ctx context.Context, appleID, password stri
 	}
 	secret := make([]byte, 32)
 	if err := op.owner.readRandom(secret); err != nil {
-		return 0, nil, operationError("initialize SRP", ErrAuthentication, 0, err)
+		return 0, nil, operationError("initialize SRP", ErrService, 0, err)
 	}
 	srp, err := newSRPClient(bytes.NewReader(secret))
 	if err != nil {
-		return 0, nil, operationError("initialize SRP", ErrAuthentication, 0, err)
+		return 0, nil, operationError("initialize SRP", ErrService, 0, err)
 	}
 	challenge, err := op.srpInit(ctx, appleID, srp.publicKey())
 	if err != nil {
@@ -1356,11 +1342,7 @@ func (op *operation) federate(ctx context.Context, appleID string) error {
 		return err
 	}
 	if response.status != http.StatusOK {
-		kind := ErrService
-		if response.status == http.StatusUnauthorized || response.status == http.StatusForbidden {
-			kind = ErrAuthentication
-		}
-		return response.operationError("federate Apple ID", kind, nil)
+		return response.operationError("federate Apple ID", ErrService, nil)
 	}
 	return nil
 }
@@ -1383,11 +1365,7 @@ func (op *operation) srpInit(ctx context.Context, appleID string, public []byte)
 		return srpChallenge{}, err
 	}
 	if response.status != http.StatusOK {
-		kind := ErrService
-		if response.status == http.StatusUnauthorized || response.status == http.StatusForbidden {
-			kind = ErrAuthentication
-		}
-		return srpChallenge{}, response.operationError("initialize SRP", kind, nil)
+		return srpChallenge{}, response.operationError("initialize SRP", ErrService, nil)
 	}
 	op.captureHashcash(response.header)
 	var body struct {
@@ -1448,7 +1426,7 @@ func (op *operation) srpComplete(ctx context.Context, appleID, challenge string,
 	case http.StatusOK, http.StatusConflict:
 		return response.status, response.body, nil
 	case http.StatusUnauthorized, http.StatusForbidden:
-		return 0, nil, response.operationError("complete SRP sign in", ErrAuthentication, nil)
+		return 0, nil, response.operationError("complete SRP sign in", completeSignInAuthKind(response.body), nil)
 	case http.StatusPreconditionFailed:
 		if err := op.repairPhoneRequirement(ctx, response); err != nil {
 			return 0, nil, err
@@ -1530,9 +1508,13 @@ func (op *operation) pendingSetupAction(response responseData, targetURL, opName
 			return response.operationError(opName, ErrService, nil)
 		}
 		failure = response.operationError(opName, ErrTermsRequired, nil)
-		failure.AccountAction = &AccountActionDiagnostics{Reason: "terms_notice"}
-		if !notice {
-			failure.AccountAction.Reason = "repair_cookie"
+		switch {
+		case flags.ShowGCBDTermsNotification:
+			failure.AccountAction = &AccountActionDiagnostics{Reason: "terms_update"}
+		case notice:
+			failure.AccountAction = &AccountActionDiagnostics{Reason: "terms_notice"}
+		default:
+			failure.AccountAction = &AccountActionDiagnostics{Reason: "repair_cookie"}
 		}
 	}
 	if !errors.Is(failure, ErrTermsRequired) {
@@ -1648,6 +1630,18 @@ func (op *operation) requestSetupAction(
 	}
 }
 
+// Only classify the final setup response, after account actions and redirects.
+func isSetupSessionExpiredStatus(r responseData) bool {
+	switch r.status {
+	case http.StatusUnauthorized, http.StatusForbidden, 450:
+		return true
+	case http.StatusMisdirectedRequest:
+		return parseRetryAfter(r.header.Get("Retry-After"), time.Now()) <= 0
+	default:
+		return false
+	}
+}
+
 func (op *operation) accountLogin(ctx context.Context) (accountResponse, error) {
 	if op.session.SessionToken == "" {
 		return accountResponse{}, operationError("exchange Apple session token", ErrInvalidSession, 0, nil)
@@ -1671,7 +1665,7 @@ func (op *operation) accountLogin(ctx context.Context) (accountResponse, error) 
 	if err != nil {
 		return accountResponse{}, err
 	}
-	if response.status == http.StatusUnauthorized || response.status == http.StatusForbidden || response.status == 450 {
+	if isSetupSessionExpiredStatus(response) {
 		return accountResponse{}, response.operationError("exchange Apple session token", ErrInvalidSession, nil)
 	}
 	if response.status < 200 || response.status >= 300 {
@@ -1696,7 +1690,7 @@ func (op *operation) validate(ctx context.Context) (accountResponse, error) {
 	if err != nil {
 		return accountResponse{}, err
 	}
-	if response.status == http.StatusUnauthorized || response.status == http.StatusForbidden || response.status == 450 {
+	if isSetupSessionExpiredStatus(response) {
 		return accountResponse{}, response.operationError("validate Apple session", ErrInvalidSession, nil)
 	}
 	if response.status < 200 || response.status >= 300 {
@@ -2084,25 +2078,13 @@ func responseServiceCode(body []byte) string {
 			return code
 		}
 	}
-	if code := serviceCodeValue(response.ErrorCode); code != "" {
-		return code
-	}
-	if code := serviceCodeValue(response.Code); code != "" {
-		return code
-	}
-	if code := serviceCodeValue(response.ServerErrorCode); code != "" {
-		return code
-	}
-	if response.Error != nil {
-		if code := serviceCodeValue(response.Error.ErrorCode); code != "" {
-			return code
-		}
-		if code := serviceCodeValue(response.Error.Code); code != "" {
+	for _, raw := range codes {
+		if code := serviceCodeValue(raw); IsInvalidCredentialsServiceCode(code) {
 			return code
 		}
 	}
-	for _, item := range response.ServiceErrors {
-		if code := serviceCodeValue(item.Code); code != "" {
+	for _, raw := range codes {
+		if code := serviceCodeValue(raw); code != "" {
 			return code
 		}
 	}

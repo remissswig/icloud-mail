@@ -8,12 +8,14 @@ import (
 	"errors"
 	"fmt"
 	"net/mail"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"icloud-api/internal/apple"
+	"icloud-api/internal/applenative"
 	"icloud-api/internal/autologincode"
 	"icloud-api/internal/domain"
 	"icloud-api/internal/netproxy"
@@ -33,6 +35,7 @@ var defaultAutoCreateConfirmationDelays = [...]time.Duration{
 	500 * time.Millisecond,
 	1500 * time.Millisecond,
 	3 * time.Second,
+	5 * time.Second,
 }
 
 const (
@@ -91,6 +94,37 @@ func (s *Service) isPanicStopActive(ctx context.Context) bool {
 func (s *Service) isAccountRiskFrozen(ctx context.Context, accountID int64) bool {
 	guard := s.antiBan()
 	return guard != nil && guard.IsAccountRiskFrozen(ctx, accountID)
+}
+
+func (s *Service) isAccountPermanentlyLocked(ctx context.Context, id int64) bool {
+	reader, ok := s.antiBan().(interface {
+		AccountRiskState(context.Context, int64) (domain.AccountRiskState, error)
+	})
+	if !ok {
+		return false
+	}
+	state, err := reader.AccountRiskState(ctx, id)
+	return err == nil && state.State == domain.RiskStateFrozenLocked
+}
+
+func (s *Service) reportAccountLock(ctx context.Context, id int64, err error) {
+	if err == nil || s.antiBan() == nil {
+		return
+	}
+	risk, ok := classifyAutoLoginRiskError(err)
+	if !ok || !errors.Is(risk, applenative.ErrAccountLocked) {
+		return
+	}
+	reportCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	if s.isAccountPermanentlyLocked(reportCtx, id) {
+		return
+	}
+	account, getErr := s.repo.GetAccount(reportCtx, id)
+	if getErr != nil {
+		account = domain.Account{ID: id}
+	}
+	s.recordAntiBanRisk(reportCtx, account, "", risk)
 }
 
 func (s *Service) accountRiskSchedule(ctx context.Context, id int64) (time.Time, bool, error) {
@@ -225,6 +259,16 @@ type operationLock struct {
 	refs  int
 }
 
+type unknownAuthRejectKey struct {
+	accountID int64
+	channel   string
+}
+
+type unknownAuthRejectStreak struct {
+	revision int64
+	count    int
+}
+
 type Service struct {
 	repo                 Repository
 	cipher               SessionCipher
@@ -272,6 +316,8 @@ type Service struct {
 	bgAutoLoginMinSpacing        time.Duration
 	manualAutoLoginPriority      map[keepAliveRecoveryKey]time.Time
 	manualAutoLoginWake          map[int64]*bgAutoLoginWake
+	unknownAuthRejectMu          sync.Mutex
+	unknownAuthRejections        map[unknownAuthRejectKey]unknownAuthRejectStreak
 	antiBanMu                    sync.RWMutex
 	antiBanGuard                 AntiBanGuard
 	explicitManageDemandMu       sync.Mutex
@@ -801,6 +847,7 @@ func (s *Service) StartAuthWithOptions(ctx context.Context, ownerAdminID, accoun
 		}
 		return nil
 	})
+	s.reportAccountLock(ctx, accountID, err)
 	return result, err
 }
 
@@ -926,6 +973,7 @@ func (s *Service) verifyAuth(ctx context.Context, ownerAdminID, accountID int64,
 		result, err = s.verifyAuthCode(ctx, ownerAdminID, accountID, challengeID, code, method, phoneID)
 		return err
 	})
+	s.reportAccountLock(ctx, accountID, err)
 	return result, err
 }
 
@@ -1040,6 +1088,9 @@ func (s *Service) verifyAuthCode(ctx context.Context, ownerAdminID, accountID in
 }
 
 func (s *Service) GetSession(ctx context.Context, accountID int64) (SessionInfo, error) {
+	if s.isAccountPermanentlyLocked(ctx, accountID) {
+		return SessionInfo{Status: "locked", Health: "locked"}, nil
+	}
 	if accountID < 1 {
 		return SessionInfo{}, errors.New("account ID must be positive")
 	}
@@ -1091,6 +1142,52 @@ func (s *Service) ClearAuth(ctx context.Context, accountID int64) error {
 	})
 }
 
+type directoryCreationIntentConfirmRepository interface {
+	ConfirmHMECreationIntentFromDirectory(context.Context, domain.Account, string, string, string) (domain.Alias, error)
+}
+
+type timedOutDirectoryReconcileRepository interface {
+	ReconcileTimedOutPendingAliases(context.Context, domain.Account, time.Time) (int, error)
+}
+
+// Reserve a matched address for its original credentials until the intent can be confirmed.
+func (s *Service) confirmDirectoryCreationIntent(ctx context.Context, account domain.Account, directory syncDirectory, filtered []apple.Alias) (confirmed *domain.Alias, skipAddress string, err error) {
+	intents, ok := s.repo.(creationIntentRepository)
+	confirmation, canConfirm := s.repo.(directoryCreationIntentConfirmRepository)
+	if !ok || !canConfirm {
+		return nil, "", nil
+	}
+	intent, err := intents.GetHMECreationIntent(ctx, account.ID)
+	if errors.Is(err, store.ErrNotFound) {
+		return nil, "", nil
+	}
+	if err != nil {
+		return nil, "", err
+	}
+	matched, status := matchCreationIntentAlias(directory.list.Aliases, &intent)
+	if status != creationIntentMatchFound {
+		return nil, "", nil
+	}
+	address := domain.NormalizeEmail(matched.HME)
+	remote, present := findAppleAlias(filtered, address)
+	if !present || !directoryAliasForwardMatches(directory, account.Email, remote) {
+		return nil, address, nil
+	}
+	alias, err := confirmation.ConfirmHMECreationIntentFromDirectory(ctx, account, intent.ID, remote.HME, remote.Label)
+	switch {
+	case err == nil:
+		return &alias, "", nil
+	case errors.Is(err, store.ErrAliasOwnershipConflict):
+		return nil, "", wrapError(CodeAliasOwnershipConflict, ErrAliasOwnershipConflict, err)
+	case errors.Is(err, store.ErrNotFound):
+		return nil, "", nil
+	case errors.Is(err, store.ErrAliasConfirmationPending):
+		return nil, address, nil
+	default:
+		return nil, address, err
+	}
+}
+
 func (s *Service) SyncAliases(ctx context.Context, accountID int64) (SyncResult, error) {
 	result, err := s.syncAliasesOnce(ctx, accountID)
 	fallbackTriggered := errors.Is(err, errNativeHMEFallback)
@@ -1100,6 +1197,7 @@ func (s *Service) SyncAliases(ctx context.Context, accountID int64) (SyncResult,
 	if err != nil {
 		err = s.coalesceNativeHMEOmittedError(ctx, accountID, fallbackTriggered, err)
 	}
+	s.reportAccountLock(ctx, accountID, err)
 	return result, err
 }
 
@@ -1107,6 +1205,14 @@ func (s *Service) syncAliasesOnce(ctx context.Context, accountID int64) (SyncRes
 	if err := s.ensureHMEOperation(ctx, accountID, domain.HMEIntentSync, ""); err != nil {
 		return SyncResult{}, err
 	}
+	afterCreate := s.pendingFirstAliasForwarding(ctx, accountID)
+	var firstConfirmed *domain.Alias
+	// Forwarding re-enters the operation and account locks. Run it after both release.
+	defer func() {
+		if afterCreate != nil && firstConfirmed != nil {
+			afterCreate(*firstConfirmed)
+		}
+	}()
 	ctx, finish, flowErr := s.beginRuntimeFlow(ctx, accountID)
 	if flowErr != nil {
 		return SyncResult{}, flowErr
@@ -1164,6 +1270,7 @@ func (s *Service) syncAliasesOnce(ctx context.Context, accountID int64) (SyncRes
 	var webInfo SessionInfo
 	var directoryWarning string
 	var reviewedCount int
+	var confirmedAliases []domain.Alias
 	var removedCount int
 	if reconcileErr != nil {
 		directoryWarning = "APPLE_DIRECTORY_RECONCILIATION_PENDING"
@@ -1187,10 +1294,42 @@ func (s *Service) syncAliasesOnce(ctx context.Context, accountID int64) (SyncRes
 		if err != nil {
 			return err
 		}
+		confirmed, skipIntentAddress, intentErr := s.confirmDirectoryCreationIntent(ctx, account, directory, filtered)
+		if errors.Is(intentErr, ErrAliasOwnershipConflict) {
+			return intentErr
+		}
+		if intentErr != nil && directoryWarning == "" {
+			directoryWarning = "APPLE_DIRECTORY_RECONCILIATION_PENDING"
+		}
+		if confirmed != nil {
+			reviewedCount++
+			confirmedAliases = append(confirmedAliases, *confirmed)
+			if firstConfirmed == nil {
+				alias := *confirmed
+				firstConfirmed = &alias
+			}
+		}
+		confirmedCount, moreConfirmed, reviewErr := s.confirmReviewedDirectoryAliases(ctx, account, directory, filtered, skipIntentAddress)
+		reviewedCount += confirmedCount
+		confirmedAliases = append(confirmedAliases, moreConfirmed...)
+		if firstConfirmed == nil && len(confirmedAliases) > 0 {
+			alias := confirmedAliases[0]
+			firstConfirmed = &alias
+		}
+		if reviewErr != nil {
+			directoryWarning = "APPLE_CANDIDATE_REVIEW_PENDING"
+		}
+
+		importCandidates := candidates
+		if skipIntentAddress != "" {
+			importCandidates = slices.DeleteFunc(slices.Clone(candidates), func(candidate domain.AliasImportCandidate) bool {
+				return candidate.Address == skipIntentAddress
+			})
+		}
 		if credentialRepo, ok := s.repo.(CredentialImportRepository); ok {
-			imported, issued, err = credentialRepo.ImportAliasesWithCredentials(ctx, accountID, candidates)
+			imported, issued, err = credentialRepo.ImportAliasesWithCredentials(ctx, accountID, importCandidates)
 		} else {
-			imported, err = s.repo.ImportAliases(ctx, accountID, candidates)
+			imported, err = s.repo.ImportAliases(ctx, accountID, importCandidates)
 		}
 		if errors.Is(err, store.ErrAliasOwnershipConflict) {
 			return wrapError(CodeAliasOwnershipConflict, ErrAliasOwnershipConflict, err)
@@ -1198,33 +1337,38 @@ func (s *Service) syncAliasesOnce(ctx context.Context, accountID int64) (SyncRes
 		if errors.Is(err, store.ErrICloudMailboxRequired) {
 			return wrapError(CodeAccountChanged, ErrAccountChanged, err)
 		}
-		if err == nil {
-			if snapshotErr := s.saveSyncForwardingSnapshot(ctx, account, directory); snapshotErr != nil && directoryWarning == "" {
-				directoryWarning = "HME_FORWARDING_SNAPSHOT_PENDING"
-			}
-			var reviewErr error
-			reviewedCount, reviewErr = s.confirmReviewedDirectoryAliases(ctx, accountID, filtered)
-			if reviewErr != nil {
-				directoryWarning = "APPLE_CANDIDATE_REVIEW_PENDING"
-			}
-			if repo, ok := s.repo.(directoryReconcileRepository); ok && reconcileReady {
-				addresses := make([]string, 0, len(list.Aliases))
-				for _, remote := range list.Aliases {
-					addresses = append(addresses, remote.HME)
-				}
-				var cleanupErr error
-				removedCount, cleanupErr = repo.ReconcileAppleDirectory(ctx, account, startedAt, addresses)
-				if cleanupErr != nil {
-					directoryWarning = "APPLE_DIRECTORY_RECONCILIATION_PENDING"
+		if err != nil {
+			return err
+		}
+		if snapshotErr := s.saveSyncForwardingSnapshot(ctx, account, directory); snapshotErr != nil && directoryWarning == "" {
+			directoryWarning = "HME_FORWARDING_SNAPSHOT_PENDING"
+		}
+		if !reconcileReady {
+			return nil
+		}
+		var cleanupErr error
+		if len(list.Aliases) == 0 {
+			if !directory.fromAccount {
+				if repo, ok := s.repo.(timedOutDirectoryReconcileRepository); ok {
+					removedCount, cleanupErr = repo.ReconcileTimedOutPendingAliases(ctx, account, startedAt)
 				}
 			}
-			// Clear stale unaddressed orphan creation intents once the authoritative
-			// directory confirms the intent's label never materialized remotely.
-			if intentRepo, ok := s.repo.(creationIntentRepository); ok && reconcileReady {
+		} else if repo, ok := s.repo.(directoryReconcileRepository); ok {
+			addresses := make([]string, 0, len(list.Aliases))
+			for _, remote := range list.Aliases {
+				addresses = append(addresses, remote.HME)
+			}
+			removedCount, cleanupErr = repo.ReconcileAppleDirectory(ctx, account, startedAt, addresses)
+		}
+		if cleanupErr != nil {
+			directoryWarning = "APPLE_DIRECTORY_RECONCILIATION_PENDING"
+		}
+		if !directory.fromAccount {
+			if intentRepo, ok := s.repo.(creationIntentRepository); ok {
 				intent, intentErr := intentRepo.GetHMECreationIntent(ctx, accountID)
 				if intentErr == nil && strings.TrimSpace(intent.Address) == "" && !intent.LeaseUntil.After(startedAt) &&
 					(strings.TrimSpace(intent.RemoteID) == "" || !intent.CreatedAt.Add(10*time.Minute).After(startedAt)) {
-					if _, found := findCreationIntentAlias(list.Aliases, &intent); !found {
+					if _, status := matchCreationIntentAlias(list.Aliases, &intent); status == creationIntentMatchMissing {
 						intentErr = s.deleteOrphanCreationIntentLocked(ctx, &intent)
 					}
 				}
@@ -1233,7 +1377,7 @@ func (s *Service) syncAliasesOnce(ctx context.Context, accountID int64) (SyncRes
 				}
 			}
 		}
-		return err
+		return nil
 	})
 	if err != nil {
 		return SyncResult{}, err
@@ -1295,7 +1439,7 @@ func (s *Service) syncAliasesOnce(ctx context.Context, accountID int64) (SyncRes
 // DeleteAlias permanently removes an Apple Hide My Email address before
 // deleting its local record. Ambiguous remote results are reconciled only by
 // reading Apple's authoritative directory.
-func (s *Service) DeleteAlias(ctx context.Context, aliasID int64) error {
+func (s *Service) DeleteAlias(ctx context.Context, aliasID int64) (resultErr error) {
 	if aliasID < 1 {
 		return errors.New("alias ID must be positive")
 	}
@@ -1310,6 +1454,7 @@ func (s *Service) DeleteAlias(ctx context.Context, aliasID int64) error {
 	if initial.AccountID < 1 {
 		return errors.New("alias account ID must be positive")
 	}
+	defer func() { s.reportAccountLock(ctx, initial.AccountID, resultErr) }()
 	if native, err := s.nativeHMEForOperation(ctx, initial.AccountID); err != nil {
 		return err
 	} else if native {
@@ -1847,8 +1992,11 @@ func (s *Service) decryptSessionForChannel(ctx context.Context, record domain.Ap
 }
 
 func (s *Service) previousSession(ctx context.Context, accountID int64, appleID string, region apple.Region) *apple.Session {
+	if s.isAccountPermanentlyLocked(ctx, accountID) {
+		return nil
+	}
 	record, err := s.repo.GetAppleWebSession(ctx, accountID)
-	if err == nil && strings.EqualFold(strings.TrimSpace(record.AppleID), appleID) {
+	if err == nil && record.RefreshState != "revoked" && strings.EqualFold(strings.TrimSpace(record.AppleID), appleID) {
 		session, decErr := s.decryptSessionForChannel(ctx, record, LocalCodePurposeICloudWeb)
 		if decErr == nil {
 			if session.Region == "" && strings.TrimSpace(record.Region) != "" {
@@ -1907,28 +2055,61 @@ func (s *Service) expireSession(ctx context.Context, accountID int64) {
 	})
 }
 
-func filterAliases(result apple.ListResult, accountEmail string) ([]apple.Alias, int, error) {
-	accountEmail = domain.NormalizeEmail(accountEmail)
-	belongs := sameEmail(result.SelectedForwardTo, accountEmail)
-	for _, address := range result.ForwardToEmails {
-		belongs = belongs || sameEmail(address, accountEmail)
+func validForwardingTarget(value string) bool {
+	parsed, err := mail.ParseAddress(value)
+	return err == nil && value != "" && parsed.Name == "" && domain.NormalizeEmail(parsed.Address) == value
+}
+
+func collectKnownForwardingTargets(result apple.ListResult, accountEmail string) (map[string]bool, string, error) {
+	known := make(map[string]bool, len(result.ForwardToEmails)+2)
+	if email := domain.NormalizeEmail(accountEmail); email != "" {
+		known[email] = true
 	}
+	for _, target := range result.ForwardToEmails {
+		target = domain.NormalizeEmail(target)
+		if !validForwardingTarget(target) {
+			return nil, "", wrapError(CodeUpstreamError, ErrUpstream, errors.New("Apple directory has an invalid forwarding target"))
+		}
+		known[target] = true
+	}
+	selected := domain.NormalizeEmail(result.SelectedForwardTo)
+	if selected != "" {
+		if !validForwardingTarget(selected) || len(result.ForwardToEmails) > 0 && !known[selected] {
+			return nil, "", wrapError(CodeAccountMismatch, ErrAccountMismatch, nil)
+		}
+		known[selected] = true
+	}
+	return known, selected, nil
+}
+
+// Web and Account sessions are bound to account.LoginID() on load and refresh.
+// Allow aliases forwarding to any verified target declared by that account's
+// directory (SelectedForwardTo / ForwardToEmails / accountEmail), while safely
+// skipping aliases with unknown or legacy forwarding targets instead of failing
+// the entire directory sync.
+func filterAliases(result apple.ListResult, accountEmail string) ([]apple.Alias, int, error) {
 	aliases, err := normalizeDirectoryAliases(result.Aliases)
+	if err != nil {
+		return nil, 0, err
+	}
+	known, selected, err := collectKnownForwardingTargets(result, accountEmail)
 	if err != nil {
 		return nil, 0, err
 	}
 	filtered := make([]apple.Alias, 0, len(aliases))
 	inactive := 0
 	for _, remote := range aliases {
-		if sameEmail(remote.ForwardToEmail, accountEmail) {
-			belongs = true
-			filtered = append(filtered, remote)
-			if !remote.IsActive {
-				inactive++
-			}
+		forward := domain.NormalizeEmail(remote.ForwardToEmail)
+		if forward == "" || !known[forward] {
+			continue
+		}
+		remote.ForwardToEmail = forward
+		filtered = append(filtered, remote)
+		if !remote.IsActive {
+			inactive++
 		}
 	}
-	if !belongs {
+	if len(result.ForwardToEmails) == 0 && selected == "" && len(aliases) > 0 && len(filtered) == 0 {
 		return nil, 0, wrapError(CodeAccountMismatch, ErrAccountMismatch, nil)
 	}
 	return filtered, inactive, nil

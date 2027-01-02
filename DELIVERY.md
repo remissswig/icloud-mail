@@ -1,6 +1,6 @@
 # 安装与交付
 
-官方仓库：<https://github.com/t508708/icloud-mail>。当前版本为 **v0.3.0-rc.12**（预发布候选版），支持 GHCR 多架构镜像（`linux/amd64`、`linux/arm64`）、私人预发布镜像源、源码构建以及 Linux amd64 离线镜像包，完整演进记录见 [更新日志](CHANGELOG.md)。仓库仅包含 Web 控制面板、Go 核心网关、Sidecar 设备边车源码（含上游拉取校验脚本与纯源码独立编译脚本）与 Docker 编排定义，不含任何专有/第三方预编译二进制、真实账号、邮件、密钥、证书或服务器运行数据。许可限制与上游致谢见 [LICENSE](LICENSE) 与 [NOTICE.md](NOTICE.md)。
+官方仓库：<https://github.com/t508708/icloud-mail>。当前版本为 **v0.3.0-rc.16**（预发布候选版），支持 GHCR 多架构镜像（`linux/amd64`、`linux/arm64`）、私人预发布镜像源、源码构建以及 Linux amd64 离线镜像包，完整演进记录见 [更新日志](CHANGELOG.md)。仓库仅包含 Web 控制面板、Go 核心网关、Sidecar 设备边车源码（含上游拉取校验脚本与纯源码独立编译脚本）与 Docker 编排定义，不含任何专有/第三方预编译二进制、真实账号、邮件、密钥、证书或服务器运行数据。许可限制与上游致谢见 [LICENSE](LICENSE) 与 [NOTICE.md](NOTICE.md)。
 
 ## 1. 标准镜像安装（GHCR / 私有镜像仓库）
 
@@ -82,8 +82,8 @@ docker compose -f compose.yaml -f compose.sidecar.yaml up -d --wait
 
 ```sh
 sha256sum --ignore-missing -c SHA256SUMS
-unzip icloud-mail-v0.3.0-rc.12-linux-amd64.zip
-cd icloud-mail-v0.3.0-rc.12
+unzip icloud-mail-v0.3.0-rc.16-linux-amd64.zip
+cd icloud-mail-v0.3.0-rc.16
 cp -n .env.example .env
 chmod 600 .env
 docker load -i images/linux-amd64.tar.gz
@@ -91,6 +91,33 @@ docker compose -f compose.yaml -f compose.offline.yaml up -d --no-build --pull n
 ```
 
 ## 发布记录
+
+### v0.3.0-rc.16（2026-12-28 · 预发布候选版）
+
+- **Apple 账号永久封禁全链路自净与前端止损去诱导**：封禁账号（`frozen_locked` / `APPLE_ACCOUNT_LOCKED`）在单事务内级联收敛原生/网页/账号/APS/商店/能力/自动登录/SLA 自愈/挑战/任务/排期全部 11 张状态表，启动自动自净存量封禁号，补齐全链路数据库写护栏与在途协程驱逐防复活，落实人工解封单调时间戳保护与共享收件精准归责；前端全页面统一呈现红危态「已封禁」并彻底移除一切登录/恢复/连通/自愈诱导入口。
+- **Docker `web-builder` 多架构构建稳定性根治**：补全 `web/package-lock.json` 中全部 12 处 Linux `@rolldown/binding` 与 `lightningcss` 的 `"libc"` 元数据，并在 `Dockerfile` `npm ci` 层加入重试与 `rolldown` 启动即检，根治 Alpine/多架构构建偶发缺失原生绑定导致的失败。
+
+### v0.3.0-rc.15（2026-12-28 · 预发布候选版）
+
+- **三通道保活与自动创建未达标根治**：隔离待机原生号与自动创建工作号保活策略（待机原生号静默零风暴、工作号稳定维持 `apple_account + icloud_web` 双通道热态与主动续期）；重构 `keepAliveICloudWebSession` 为锁外网络 `Validate` + 固定锁序短锁原子 CAS，彻底消除假活 `icloud_web` 撞 `421` 死循环与连接检测误判（精准分流 `ShowGCBDTermsNotification` 条款、锁号与瞬时 DB 读错）。
+- **`auto` 模式会话过期自愈闭环与精准诊断时间戳**：补齐 `auto` 回退链路中提交 `401`、`expireAutoSession` 及准备阶段降级回退三处漏唤醒后台自动重登断点；前端错误诊断补齐 `ApiError.occurredAt` 精确失败时间戳。
+- **账号列表快捷筛选与零切页原地家庭组弹窗**：后端新增零 N+1 `alias_bucket` / `family_status` 组合筛选；前端上线 5 场景快捷预设、「隐藏 ≥740」一键开关、行内家庭直达按钮、批量入组与一体化原地弹窗 `AccountFamilyQuickDialog.vue`（含原地拉人、移出腾位、建组/入组/退组换组及原地 2FA 验证，通过 1440/1024/390 全视口零溢出验收）。
+
+### v0.3.0-rc.14（2026-12-28 · 预发布候选版）
+
+- **App Store 实时余额刷新与真实 DOM / DSID 防串号解析根治**：刷新套餐与刷新订阅报价时自动联动拉取 App Store 实时账户余额并原子回写落库；适配真实 `#apple-id-account` / `account-credit` DOM、隐藏子树剪枝与 Unicode CSS 空白剥离，并通过 DSID 优先跨账号守卫彻底避免误采与串号，零余额与非零余额均可精准同步。
+- **家庭拉入子号 / 子号主动加入 HTTP 401 修复与全协议上游对齐**：修复家庭成员拉入、子号主动加入与家庭写操作链路的 HTTP `401` 故障；完成全栈协议漏洞自查并将默认虚拟设备指纹对齐至 macOS 15.3.2 规范，覆盖 GSA/Delegate/APS/HME/Mail/Store 全链路协议加固。
+- **防封调度惊群拆除、孤儿状态清理与 PG 在线 DDL 防死锁（Rev 43）**：重构 `native_session_renewal` 离散抖动排程消除多账号续期共振，收敛 `device_registration` 6h 冷却退避并消除单错双记；完善删号清理、净化历史孤儿 `egress_breaker_states` 记录并打通防封审计落库；根治在线 DDL 升级表锁死锁风险并平滑升级 PostgreSQL Schema 至 **Rev 43**（`schema_runtime_guard_v1`）。
+
+### v0.3.0-rc.13（2026-12-27 · 预发布候选版）
+
+- **一键连接商店 `STORE_UPSTREAM_REJECTED` 协议根治与全态商店余额展示**：
+  - 根治 Apple Commerce Shield 对 `/WebObjects/MZFinance.woa/wa/authenticate` 缺少末尾 `/` 的边缘拦截问题（覆盖默认入口、Bag 解析、状态恢复、礼品卡 Bag 与 30x 重定向全链路强制补 `/`）；彻底移除失效 `/auth/v1/native/fast/` 204 兼容路径；新增基于严格源站信号判定的纯边缘拦截重试（共享发送预算上限 4 次，2FA 阶段严禁重放 403/404/500/503，搭配只读 `readOnlyCookieJar` 杜绝毒化 Cookie Jar 与循环重定向保护）。
+  - 全链路支持 App Store 登录与礼品卡预检/兑换后的**全态余额采集、加密落库与控制台清晰呈现**：无论有正余额或 0 余额（按多币种规范生成如 `$0.00` / `¥0.00` / `¥0`），均写入加密 `StoreFrameworkState` 并通过 `SaveAppleStoreFrameworkStateIfMatch` 数据库原子 CAS + 账号锁保护并发重登不覆写；单飞刷新后同步 `refreshLatestStoreSession` 并在 AppleID 失配/登出时彻底清零；前端 4 态（有余额 / 0 余额显式标注「无余额」/ 老会话「待同步」/ 断连清零）覆盖顶部标签、账单摘要、套餐卡片、商店详情弹窗与登录成功提示，并完成 390px/1024px 响应式零溢出验收。
+- **弹性无封顶高并发与 Apple 生态和谐架构（外紧内松、零封号风险与零读/写风暴）**：
+  - 落地 Little's Law / AIMD 自适应并发与邮箱池智能打散选号（`pool_account_picker.go` + 复合部分索引消除假空池与大并发选号扫表），补齐 `active_receiver` 零空转三态（待机 / IDLE 实时推送 / 按需收信）、事件驱动按需预热与无惊群自适应限流；引入按代理出口平滑的 IMAP 冷连节拍器（`egress_pacer.go`）与连接池 LRU 复用，无论外部并发多高均只靠长连接 IDLE 推送与极低频稳态交互对接 Apple。
+- **高并发真实任务全栈缺陷根治与稳定性加固**：
+  - 根治真实取件高峰暴露的 IMAP 读超时自愈、IDLE 断线退避自愈、HTTP 冷连预算与预热接线、新增主号 Onboard 与 APS 审批链路缺陷、以及关服 `Close()` 期间 `enterLifecycleContext` 生命周期锁防自锁死锁；同步更新 [docs/openapi.yaml](docs/openapi.yaml) 与内置 `/docs/` 文档。
 
 ### v0.3.0-rc.12（2026-12-27 · 预发布候选版）
 

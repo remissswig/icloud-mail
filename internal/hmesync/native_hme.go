@@ -5,7 +5,6 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
-	"net/mail"
 	"strings"
 	"time"
 
@@ -35,10 +34,16 @@ var errNativeHMEFallback = errors.New("native HME discovery selected an existing
 type nativeCreationAttemptKey struct{}
 type nativeCreationAttempt struct{ claimed bool }
 
+const (
+	nativeHMEAuthBypassTTL = 6 * time.Hour
+	nativeHMEMissingTTL    = 30 * time.Minute
+)
+
 type nativeHMEPause struct {
-	version string
-	until   time.Time
-	cause   error
+	version    string
+	until      time.Time
+	cause      error
+	authBypass bool
 }
 
 func (s *Service) SetNativeHMEBackend(backend NativeHMEBackend) { s.nativeHME = backend }
@@ -72,6 +77,20 @@ func (s *Service) HasNativeHME(ctx context.Context, id int64) (bool, error) {
 		return false, nil
 	}
 	return ready, mapAppleError(err, false)
+}
+
+func isNativeHMEEndpointAuthRejected(err error) bool {
+	if err == nil || !errors.Is(err, apple.ErrHMEAuthentication) {
+		return false
+	}
+	if errors.Is(err, applenative.ErrNativeSessionExpired) || errors.Is(err, domain.ErrNativeAuthRequired) {
+		return false
+	}
+	var recoveryErr *applenative.NativeSessionRecoveryError
+	if errors.As(err, &recoveryErr) {
+		return false
+	}
+	return true
 }
 
 func nativeHMEAuthFailure(err error) bool {
@@ -192,6 +211,18 @@ func (s *Service) discoverNativeHMEOnDemand(ctx context.Context, id int64) error
 	if err != nil || direct {
 		return err
 	}
+	if s.nativeHMEHasAuthBypass(ctx, id) {
+		_, listErr := s.nativeHME.NativeHMEList(ctx, id)
+		if listErr == nil {
+			s.InvalidateNativeHMEAvailability(id)
+			return nil
+		}
+		if isNativeHMEEndpointAuthRejected(listErr) {
+			s.storeNativeHMEAuthBypass(ctx, id, listErr)
+			return nil
+		}
+		return listErr
+	}
 	if refresher, ok := s.nativeHME.(interface {
 		RefreshNativeHMEOnDemand(context.Context, int64) (bool, error)
 	}); ok {
@@ -230,6 +261,39 @@ func (s *Service) discoverNativeHMEOnDemand(ctx context.Context, id int64) error
 		_ = s.rememberNativeHMEUnavailable(ctx, id, err)
 	}
 	return err
+}
+
+func (s *Service) nativeHMEHasAuthBypass(ctx context.Context, id int64) bool {
+	if s == nil || s.nativeHME == nil {
+		return false
+	}
+	unavailable, ok := s.nativeHMEUnavailable.Load(id)
+	if !ok {
+		return false
+	}
+	value, ok := unavailable.(nativeHMEPause)
+	if !ok || !value.authBypass || !s.nativeHMECacheNow().Before(value.until) {
+		return false
+	}
+	version, err := s.nativeHMEVersion(ctx, id)
+	return err == nil && value.version == version
+}
+
+func (s *Service) nativeHMEBypassed(ctx context.Context, id int64) bool {
+	if s == nil || s.nativeHME == nil {
+		return false
+	}
+	if s.nativeHMEOmitted(ctx, id) {
+		return true
+	}
+	if unavailable, ok := s.nativeHMEUnavailable.Load(id); ok {
+		if value, ok := unavailable.(nativeHMEPause); ok && (value.cause == nil || value.authBypass) && s.nativeHMECacheNow().Before(value.until) {
+			if version, err := s.nativeHMEVersion(ctx, id); err == nil && value.version == version {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (s *Service) nativeHMEOmitted(ctx context.Context, id int64) bool {
@@ -285,10 +349,30 @@ func (s *Service) rememberNativeHMEUnavailable(ctx context.Context, id int64, er
 	return true
 }
 
+func (s *Service) storeNativeHMEAuthBypass(ctx context.Context, id int64, err error) {
+	version, versionErr := s.nativeHMEVersion(ctx, id)
+	if versionErr == nil {
+		s.cacheNativeHMEUnavailable(id, nativeHMEPause{
+			version:    version,
+			until:      s.nativeHMECacheNow().Add(nativeHMEAuthBypassTTL),
+			cause:      mapAppleError(err, false),
+			authBypass: true,
+		})
+	}
+}
+
+func (s *Service) rememberNativeHMEAuthBypass(ctx context.Context, id int64, err error) bool {
+	if !isNativeHMEEndpointAuthRejected(err) || !s.legacyHMERecoverable(ctx, id) {
+		return false
+	}
+	s.storeNativeHMEAuthBypass(ctx, id, err)
+	return true
+}
+
 func (s *Service) rememberMissingNativeHME(ctx context.Context, id int64) {
 	version, versionErr := s.nativeHMEVersion(ctx, id)
 	if versionErr == nil {
-		s.cacheNativeHMEUnavailable(id, nativeHMEPause{version: version, until: s.nativeHMECacheNow().Add(5 * time.Minute)})
+		s.cacheNativeHMEUnavailable(id, nativeHMEPause{version: version, until: s.nativeHMECacheNow().Add(nativeHMEMissingTTL)})
 	}
 }
 
@@ -708,6 +792,9 @@ func (s *Service) createNativeAlias(ctx context.Context, id int64, channel strin
 				return markPendingConfirmation(wrapPersistenceError(err))
 			}
 			nativeRemoteStarted = true
+			if probe {
+				s.observeManualCreationAttempt(ctx, id, s.now())
+			}
 			remoteCtx, cancelRemote := creationIntentRemoteContext(ctx, intent)
 			generated, err = s.nativeHME.NativeHMEGenerate(remoteCtx, id)
 			cancelRemote()
@@ -891,24 +978,9 @@ func filterNativeAliases(list apple.ListResult, accountEmail string) ([]apple.Al
 	if err != nil {
 		return nil, 0, err
 	}
-	known := map[string]bool{domain.NormalizeEmail(accountEmail): true}
-	validTarget := func(value string) bool {
-		parsed, err := mail.ParseAddress(value)
-		return err == nil && value != "" && domain.NormalizeEmail(parsed.Address) == value
-	}
-	for _, target := range list.ForwardToEmails {
-		target = domain.NormalizeEmail(target)
-		if !validTarget(target) {
-			return nil, 0, wrapError(CodeUpstreamError, ErrUpstream, errors.New("Apple directory has an invalid forwarding target"))
-		}
-		known[target] = true
-	}
-	selected := domain.NormalizeEmail(list.SelectedForwardTo)
-	if selected != "" {
-		if !validTarget(selected) || len(list.ForwardToEmails) > 0 && !known[selected] {
-			return nil, 0, wrapError(CodeAccountMismatch, ErrAccountMismatch, nil)
-		}
-		known[selected] = true
+	known, _, err := collectKnownForwardingTargets(list, accountEmail)
+	if err != nil {
+		return nil, 0, err
 	}
 	inactive := 0
 	for i := range aliases {

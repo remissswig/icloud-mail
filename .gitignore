@@ -42,7 +42,6 @@
 /.tmp/
 **/.gocache/
 **/.DS_Store
-/AGENTS.md
 /CLAUDE.md
 /GEMINI.md
 *.so

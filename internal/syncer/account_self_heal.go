@@ -5,10 +5,18 @@ import (
 	"errors"
 	"time"
 
+	mailfetch "icloud-api/internal/mail"
 	"icloud-api/internal/store"
 )
 
 var ErrAccountQuarantined = errors.New("account is isolated pending health probe")
+
+// isEgressPacedError reports whether err is a local IMAP egress pacing/breaker
+// deferral, which must never be recorded as an upstream sync failure or counted
+// toward account self-heal quarantine.
+func isEgressPacedError(err error) bool {
+	return errors.Is(err, mailfetch.ErrEgressPaced)
+}
 
 type selfHealRepository interface {
 	GetAccountSelfHeal(context.Context, int64) (store.AccountSelfHeal, error)
@@ -60,6 +68,9 @@ func (m *Manager) isSelfHealIsolated(ctx context.Context, id int64) bool {
 }
 
 func (m *Manager) allowSelfHealSync(ctx context.Context, id int64) error {
+	if m.accountLocked(ctx, id) {
+		return ErrAccountQuarantined
+	}
 	repo, ok := m.repo.(selfHealRepository)
 	if !ok {
 		return nil

@@ -31,6 +31,7 @@ var (
 	ErrPoolRetirementPending       = errors.New("pool alias retirement alias is pending Apple confirmation")
 	ErrPoolRetirementShared        = errors.New("mailbox is in use by another project")
 	ErrPoolClientHasLeases         = errors.New("pool project still has leases")
+	ErrPoolClientUnauthorized      = errors.New("pool client key invalid or rotated")
 	ErrPoolKeyNotStored            = errors.New("pool client key has no stored copy")
 )
 
@@ -48,6 +49,7 @@ func (e *PoolAliasPublishBusyError) Unwrap() error {
 }
 
 type PoolClient struct {
+	TokenHash               string     `json:"-"`
 	ID                      string     `json:"id"`
 	Project                 string     `json:"project"`
 	Enabled                 bool       `json:"enabled"`
@@ -118,6 +120,7 @@ type PoolLease struct {
 }
 
 type PoolClaim struct {
+	TokenHash  string `json:"-"`
 	RequestID  string `json:"request_id"`
 	Count      int    `json:"count"`
 	AccountID  int64  `json:"account_id"`
@@ -239,6 +242,7 @@ func (s *Store) CreatePoolClientWithRules(ctx context.Context, project, senderFi
 		SubjectFilter: subjectFilter,
 		CreatedAt:     s.now().UTC(),
 	}
+	ctx = WithScopedMailboxInvalidation(ctx)
 	tx, err := s.poolTx(ctx)
 	if err != nil {
 		return PoolClient{}, "", err
@@ -255,6 +259,9 @@ func (s *Store) CreatePoolClientWithRules(ctx context.Context, project, senderFi
 	if err != nil {
 		return client, token, err
 	}
+	digest := poolTokenHash(token)
+	s.InvalidatePoolClientScope(id, "", digest)
+	defer s.InvalidatePoolClientScope(id, "", digest)
 	return client, token, tx.Commit()
 }
 
@@ -276,13 +283,54 @@ func (s *Store) ListPoolClients(ctx context.Context) ([]PoolClient, error) {
 }
 
 func (s *Store) AuthenticatePoolClient(ctx context.Context, token string) (PoolClient, error) {
-	v, err := scanPoolClientRow(s.queryRowContext(ctx, `SELECT `+poolClientSelectCols+` FROM pool_clients WHERE token_hash = ? AND enabled = TRUE`, poolTokenHash(token)))
-	if err != nil {
+	return s.AuthenticatePoolClientWithColdGate(ctx, token, nil)
+}
+
+// AuthenticatePoolClientWithColdGate authenticates a pool client token and
+// invokes coldGate (when non-nil) strictly on hot-cache miss right before
+// querying PostgreSQL. Hot-cache hits bypass coldGate completely.
+func (s *Store) AuthenticatePoolClientWithColdGate(ctx context.Context, token string, coldGate ColdAuthGate) (_ PoolClient, retErr error) {
+	if err := ctx.Err(); err != nil {
 		return PoolClient{}, err
+	}
+	key := mailboxCacheKey{kind: mailboxPoolClientKey, hash: poolTokenHash(token)}
+	var v PoolClient
+	var stamp mailboxCacheToken
+	var hit bool
+	if !s.hasRuntimeHeartbeat() || s.fastPathSelfHeld() {
+		var cached any
+		cached, stamp = s.cachedMailbox(key)
+		v, hit = cached.(PoolClient)
+	}
+	if !hit {
+		if coldGate != nil {
+			release, err := coldGate(ctx)
+			if err != nil {
+				return PoolClient{}, err
+			}
+			if release != nil {
+				defer func() {
+					release(errors.Is(retErr, ErrNotFound) || errors.Is(retErr, ErrPoolClientExpired))
+				}()
+			}
+		}
+		var err error
+		v, err = scanPoolClientRow(s.queryRowContext(ctx, `SELECT `+poolClientSelectCols+` FROM pool_clients WHERE token_hash = ? AND enabled = TRUE`, key.hash))
+		if err != nil {
+			return PoolClient{}, err
+		}
+	}
+	if !v.Enabled {
+		return PoolClient{}, ErrNotFound
 	}
 	if v.ExpiresAt != nil && !s.now().UTC().Before(*v.ExpiresAt) {
 		return PoolClient{}, ErrPoolClientExpired
 	}
+	v.TokenHash = key.hash
+	if !hit && stamp.valid {
+		s.mailboxCache.put(key, stamp, v)
+	}
+	v.ExpiresAt = copyMailboxPointer(v.ExpiresAt)
 	return v, nil
 }
 
@@ -291,6 +339,7 @@ func (s *Store) UpdatePoolClient(ctx context.Context, id string, enabled bool, r
 }
 
 func (s *Store) UpdatePoolClientWithRules(ctx context.Context, id string, enabled bool, rotate bool, senderFilter, subjectFilter *string) (string, error) {
+	ctx = WithScopedMailboxInvalidation(ctx)
 	id = strings.TrimSpace(id)
 	if id == "" {
 		return "", ErrNotFound
@@ -318,8 +367,8 @@ func (s *Store) UpdatePoolClientWithRules(ctx context.Context, id string, enable
 	if err := s.ensureCiphertextKeyAllowedTx(ctx, tx, tokenCiphertext); err != nil {
 		return "", err
 	}
-	var curSender, curSubject string
-	if err := s.txQueryRowContext(ctx, tx, `SELECT sender_filter, subject_filter FROM pool_clients WHERE id = ? AND deleted_at=0 FOR UPDATE`, id).Scan(&curSender, &curSubject); err != nil {
+	var curSender, curSubject, oldHash string
+	if err := s.txQueryRowContext(ctx, tx, `SELECT sender_filter, subject_filter, token_hash FROM pool_clients WHERE id = ? AND deleted_at=0 FOR UPDATE`, id).Scan(&curSender, &curSubject, &oldHash); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return "", ErrNotFound
 		}
@@ -333,9 +382,11 @@ func (s *Store) UpdatePoolClientWithRules(ctx context.Context, id string, enable
 	}
 	query := `UPDATE pool_clients SET enabled = ?, sender_filter = ?, subject_filter = ?, webhook_policy_version = CASE WHEN NOT ? THEN webhook_policy_version + 1 ELSE webhook_policy_version END WHERE id = ?`
 	args := []any{enabled, curSender, curSubject, enabled, id}
+	newHash := oldHash
 	if rotate {
+		newHash = poolTokenHash(token)
 		query = `UPDATE pool_clients SET enabled = ?, sender_filter = ?, subject_filter = ?, token_hash = ?, token_ciphertext = ?, webhook_policy_version = webhook_policy_version + 1 WHERE id = ?`
-		args = []any{enabled, curSender, curSubject, poolTokenHash(token), tokenCiphertext, id}
+		args = []any{enabled, curSender, curSubject, newHash, tokenCiphertext, id}
 	}
 	result, err := s.txExecContext(ctx, tx, query, args...)
 	if err != nil {
@@ -350,6 +401,8 @@ func (s *Store) UpdatePoolClientWithRules(ctx context.Context, id string, enable
 			SET status = 'canceled', last_error = 'client_disabled'
 			WHERE client_id = ? AND status = 'pending'`, id)
 	}
+	s.InvalidatePoolClientScope(id, oldHash, newHash)
+	defer s.InvalidatePoolClientScope(id, oldHash, newHash)
 	return token, tx.Commit()
 }
 
@@ -380,14 +433,15 @@ func (s *Store) PoolClientToken(ctx context.Context, id string) (string, error) 
 // Keep the client ID and project name for historical leases, but revoke
 // access and free the name for a new project with an independent ID.
 func (s *Store) DeletePoolClient(ctx context.Context, id string) error {
+	ctx = WithScopedMailboxInvalidation(ctx)
 	id = strings.TrimSpace(id)
 	tx, err := s.poolTx(ctx)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	var lockedID string
-	err = s.txQueryRowContext(ctx, tx, `SELECT id FROM pool_clients WHERE id=? AND deleted_at=0 FOR UPDATE`, id).Scan(&lockedID)
+	var oldHash string
+	err = s.txQueryRowContext(ctx, tx, `SELECT token_hash FROM pool_clients WHERE id=? AND deleted_at=0 FOR UPDATE`, id).Scan(&oldHash)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrNotFound
 	}
@@ -412,6 +466,8 @@ func (s *Store) DeletePoolClient(ctx context.Context, id string) error {
 	if err != nil {
 		return err
 	}
+	s.InvalidatePoolClientScope(id, oldHash, "deleted:"+id)
+	defer s.InvalidatePoolClientScope(id, oldHash, "deleted:"+id)
 	return tx.Commit()
 }
 
@@ -1086,7 +1142,19 @@ func (s *Store) PoolLeaseAliases(ctx context.Context, leases []PoolLease) (map[i
 }
 
 func (s *Store) GetPoolLease(ctx context.Context, id, clientID string) (PoolLease, error) {
-	return scanPoolLease(s.queryRowContext(ctx, poolLeaseSelect+` WHERE l.id=? AND (?='' OR l.client_id=?)`, id, clientID, clientID))
+	if err := ctx.Err(); err != nil {
+		return PoolLease{}, err
+	}
+	key := mailboxCacheKey{kind: mailboxPoolLeaseKey, hash: id, root: clientID}
+	cached, stamp := s.cachedMailbox(key)
+	if v, ok := cached.(PoolLease); ok && (v.State != "leased" || s.now().Before(v.ExpiresAt)) {
+		return v, nil
+	}
+	v, err := scanPoolLease(s.queryRowContext(ctx, poolLeaseSelect+` WHERE l.id=? AND (?='' OR l.client_id=?)`, id, clientID, clientID))
+	if err == nil && (v.State != "leased" || s.now().Before(v.ExpiresAt)) {
+		s.mailboxCache.put(key, stamp, v)
+	}
+	return v, err
 }
 
 func (s *Store) InspectPoolLeaseAliasID(ctx context.Context, clientID, leaseID string) (int64, string, error) {
@@ -1106,18 +1174,22 @@ func (s *Store) hasActiveAliasPublicationLeaseTx(ctx context.Context, tx *sql.Tx
 	nowNano := time.Now().UnixNano()
 	aliasScope := fmt.Sprintf("alias:%d", aliasID)
 	var active bool
+	var err error
 	if clientID != "" {
-		err := s.txQueryRowContext(ctx, tx, `SELECT EXISTS(
+		err = s.txQueryRowContext(ctx, tx, `SELECT EXISTS(
 			SELECT 1 FROM credential_publish_leases
 			WHERE expires_at>? AND (scope='*' OR scope=? OR scope=?)
 		)`, nowNano, aliasScope, "client:"+clientID).Scan(&active)
+	} else {
+		err = s.txQueryRowContext(ctx, tx, `SELECT EXISTS(
+			SELECT 1 FROM credential_publish_leases
+			WHERE expires_at>? AND (scope='*' OR scope=?)
+		)`, nowNano, aliasScope).Scan(&active)
+	}
+	if err != nil || active {
 		return active, err
 	}
-	err := s.txQueryRowContext(ctx, tx, `SELECT EXISTS(
-		SELECT 1 FROM credential_publish_leases
-		WHERE expires_at>? AND (scope='*' OR scope=?)
-	)`, nowNano, aliasScope).Scan(&active)
-	return active, err
+	return s.checkForeignFastPathLeaseTx(ctx, tx)
 }
 
 func (s *Store) poolRequestLeasesTx(ctx context.Context, tx *sql.Tx, clientID, requestID string) ([]PoolLease, error) {
@@ -1176,30 +1248,44 @@ func (s *Store) enrollNewPoolCandidates(ctx context.Context) error {
 		return nil
 	}
 
-	const candidateCTE = `WITH eligible_accounts AS MATERIALIZED (
-		SELECT p.account_id, p.enroll_after
-		FROM pool_accounts p
-		JOIN accounts a ON a.id=p.account_id
-		LEFT JOIN account_mailbox_settings ms ON ms.account_id=a.id
-		WHERE p.auto_enroll=TRUE
-		  AND a.enabled=TRUE
-		  AND COALESCE(ms.mailbox_type,'icloud')='icloud'
-	), candidate_ids AS (
-		SELECT al.id
-		FROM eligible_accounts ea
-		JOIN aliases al ON al.account_id=ea.account_id AND al.id>ea.enroll_after
-		WHERE al.enabled=TRUE
-		  AND al.auto_enroll_eligible=TRUE
-		  AND al.credential_mode='v2'
-		  AND al.credential_version>0
-		  AND COALESCE(al.last_sync_error,'')<>'APPLE_ALIAS_CONFIRMATION_PENDING'
-		EXCEPT
-		SELECT existing.alias_id
-		FROM pool_members existing
-		WHERE existing.alias_id > COALESCE((SELECT MIN(enroll_after) FROM eligible_accounts), 0)
-	) `
-	const candidateSelect = ` FROM candidate_ids c
-	 JOIN aliases al ON al.id=c.id
+	const maxBatches = 20
+	var cursor int64
+	for range maxBatches {
+		ids, err := s.poolEnrollmentIDs(ctx, cursor)
+		if err != nil {
+			restoreDirty()
+			return err
+		}
+		if len(ids) > 0 {
+			if err := s.enrollPoolBatch(ctx, ids); err != nil {
+				restoreDirty()
+				return err
+			}
+			cursor = ids[len(ids)-1]
+		}
+		if len(ids) < poolEnrollBatchSize {
+			s.poolEnrollLastFullAt.Store(nowNano)
+			return nil
+		}
+	}
+	// An exactly full final batch does not necessarily leave work for the next tick.
+	var more bool
+	if err := s.queryRowContext(ctx, `SELECT EXISTS(SELECT 1`+poolEnrollmentSQL+` AND al.id > $1)`, cursor).Scan(&more); err != nil {
+		restoreDirty()
+		return err
+	}
+	if more {
+		s.poolEnrollDirty.Store(true)
+	} else {
+		s.poolEnrollLastFullAt.Store(nowNano)
+	}
+	return nil
+}
+
+const poolEnrollBatchSize = 500
+
+// Recheck the complete candidate predicate under the write transaction's snapshot.
+const poolEnrollmentSQL = ` FROM aliases al
 	 JOIN pool_accounts p ON p.account_id=al.account_id
 	 JOIN accounts a ON a.id=al.account_id
 	 LEFT JOIN account_mailbox_settings ms ON ms.account_id=a.id
@@ -1209,36 +1295,40 @@ func (s *Store) enrollNewPoolCandidates(ctx context.Context) error {
 	 AND al.id>p.enroll_after
 	 AND COALESCE(ms.mailbox_type,'icloud')='icloud'
 	 AND COALESCE(al.last_sync_error,'')<>'APPLE_ALIAS_CONFIRMATION_PENDING'
+	 AND NOT EXISTS (SELECT 1 FROM pool_members pm WHERE pm.alias_id = al.id)
 	 AND ` + poolUnconsumedAliasSQL + ` AND ` + poolUnsharedAliasSQL
-	var pending bool
-	if err := s.queryRowContext(ctx, candidateCTE+`SELECT EXISTS(SELECT 1`+candidateSelect+`)`).Scan(&pending); err != nil {
-		restoreDirty()
-		return err
+
+func (s *Store) poolEnrollmentIDs(ctx context.Context, cursor int64) ([]int64, error) {
+	rows, err := s.queryContext(ctx, `SELECT al.id`+poolEnrollmentSQL+` AND al.id > $1 ORDER BY al.id LIMIT 500`, cursor)
+	if err != nil {
+		return nil, err
 	}
-	if !pending {
-		s.poolEnrollLastFullAt.Store(nowNano)
-		return nil
+	defer rows.Close()
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
 	}
+	return ids, rows.Err()
+}
+
+func (s *Store) enrollPoolBatch(ctx context.Context, ids []int64) error {
 	tx, err := s.poolTx(ctx)
 	if err != nil {
-		restoreDirty()
 		return err
 	}
 	defer tx.Rollback()
-	_, err = s.txExecContext(ctx, tx, candidateCTE+`INSERT INTO pool_members(alias_id,state,updated_at)
-	 SELECT al.id,'available',?`+candidateSelect+`
+	_, err = s.txExecContext(ctx, tx, `INSERT INTO pool_members(alias_id,state,updated_at)
+	 SELECT al.id,'available',$1`+poolEnrollmentSQL+` AND al.id = ANY($2::bigint[])
 	 ORDER BY al.id FOR SHARE OF a,p SKIP LOCKED
-	 ON CONFLICT(alias_id) DO NOTHING`, timestamp(s.now()))
+	 ON CONFLICT(alias_id) DO NOTHING`, timestamp(s.now()), ids)
 	if err != nil {
-		restoreDirty()
 		return err
 	}
-	if err := tx.Commit(); err != nil {
-		restoreDirty()
-		return err
-	}
-	s.poolEnrollLastFullAt.Store(nowNano)
-	return nil
+	return tx.Commit()
 }
 
 // NextPoolLeaseExpiry returns the earliest expiration timestamp among active
@@ -1307,6 +1397,13 @@ func (s *Store) expireDuePoolLeases(ctx context.Context) (int, error) {
 }
 
 func (s *Store) expirePoolBatch(ctx context.Context, ids []string) (int, error) {
+	ctx = WithScopedMailboxInvalidation(ctx)
+	var unlockLocalPublish func()
+	defer func() {
+		if unlockLocalPublish != nil {
+			unlockLocalPublish()
+		}
+	}()
 	tx, err := s.poolTx(ctx)
 	if err != nil {
 		return 0, err
@@ -1327,21 +1424,31 @@ func (s *Store) expirePoolBatch(ctx context.Context, ids []string) (int, error) 
 	if err != nil {
 		return 0, err
 	}
-	var batch poolCredentialBatch
-	var scopes, locked []string
+	type dueRow struct {
+		id, client       string
+		aliasID, version int64
+		shared           bool
+	}
+	var candidates []dueRow
+	var allRotateScopes []string
+	var scopeGroups [][]string
 	for rows.Next() {
-		var id, client string
-		var aliasID, version int64
-		var shared bool
-		if err := rows.Scan(&id, &client, &aliasID, &version, &shared); err != nil {
+		var r dueRow
+		if err := rows.Scan(&r.id, &r.client, &r.aliasID, &r.version, &r.shared); err != nil {
 			rows.Close()
 			return 0, err
 		}
-		locked = append(locked, id)
-		if aliasID > 0 && !shared {
-			batch.ids = append(batch.ids, aliasID)
-			batch.versions = append(batch.versions, version)
-			scopes = append(scopes, "alias:"+strconv.FormatInt(aliasID, 10), "client:"+client)
+		candidates = append(candidates, r)
+		var grp []string
+		if r.aliasID > 0 {
+			grp = append(grp, "alias:"+strconv.FormatInt(r.aliasID, 10))
+		}
+		if r.client != "" {
+			grp = append(grp, "client:"+r.client)
+		}
+		scopeGroups = append(scopeGroups, grp)
+		if r.aliasID > 0 && !r.shared {
+			allRotateScopes = append(allRotateScopes, "alias:"+strconv.FormatInt(r.aliasID, 10), "client:"+r.client)
 		}
 	}
 	if err := rows.Close(); err != nil {
@@ -1350,13 +1457,39 @@ func (s *Store) expirePoolBatch(ctx context.Context, ids []string) (int, error) 
 	if err := rows.Err(); err != nil {
 		return 0, err
 	}
+	if len(candidates) == 0 {
+		return len(ids), nil
+	}
+	if len(allRotateScopes) > 0 {
+		if err := s.lockPublishScopesTx(ctx, tx, allRotateScopes, true); err != nil {
+			return 0, err
+		}
+	}
+	accepted, unlockLocal := s.LockAvailableLocalPublishScopesForMutation(scopeGroups)
+	unlockLocalPublish = unlockLocal
+	var batch poolCredentialBatch
+	var locked []string
+	var lockedAliases []int64
+	for i, r := range candidates {
+		if !accepted[i] {
+			continue
+		}
+		locked = append(locked, r.id)
+		lockedAliases = append(lockedAliases, r.aliasID)
+		if r.aliasID > 0 && !r.shared {
+			batch.ids = append(batch.ids, r.aliasID)
+			batch.versions = append(batch.versions, r.version)
+		}
+	}
 	if len(locked) == 0 {
 		return len(ids), nil
 	}
-	if len(scopes) > 0 {
-		if err := s.lockPublishScopesTx(ctx, tx, scopes, true); err != nil {
-			return 0, err
-		}
+	if foreignBusy, foreignErr := s.checkForeignFastPathLeaseTx(ctx, tx); foreignErr != nil {
+		return 0, foreignErr
+	} else if foreignBusy {
+		return len(ids), nil
+	}
+	if len(batch.ids) > 0 {
 		if err := batch.issue(s); err != nil {
 			return 0, err
 		}
@@ -1392,11 +1525,15 @@ func (s *Store) expirePoolBatch(ctx context.Context, ids []string) (int, error) 
 	if err != nil {
 		return 0, err
 	}
+	invalidate := func() {
+		for i, id := range locked {
+			s.InvalidatePoolLeaseScope(id, lockedAliases[i])
+		}
+	}
+	invalidate()
+	defer invalidate()
 	if err := tx.Commit(); err != nil {
 		return 0, err
-	}
-	if len(batch.ids) > 0 {
-		s.invalidateAllMailboxCache()
 	}
 	return len(ids) - expired, nil
 }

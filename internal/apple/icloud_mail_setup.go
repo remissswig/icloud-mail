@@ -352,11 +352,11 @@ func (c *Client) AcceptPendingICloudTermsPre2FA(ctx context.Context, appleID, pa
 	}
 	frameID, err := c.newUUID()
 	if err != nil {
-		return false, operationError("sign in", ErrAuthentication, 0, err)
+		return false, operationError("sign in", ErrService, 0, err)
 	}
 	clientID, err := c.newUUID()
 	if err != nil {
-		return false, operationError("sign in", ErrAuthentication, 0, err)
+		return false, operationError("sign in", ErrService, 0, err)
 	}
 	session := Session{
 		Region:   preferredRegion,
@@ -433,7 +433,7 @@ func (op *operation) acceptPre2FATermsInCurrentSession(ctx context.Context, requ
 	if loginErr != nil {
 		return false, loginErr
 	}
-	if response.status == http.StatusUnauthorized || response.status == http.StatusForbidden || response.status == 450 {
+	if isSetupSessionExpiredStatus(response) {
 		return false, response.operationError("exchange Apple session token", ErrInvalidSession, nil)
 	}
 	if response.status < 200 || response.status >= 300 {

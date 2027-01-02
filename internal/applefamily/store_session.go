@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/google/uuid"
 	"icloud-api/internal/applenative"
@@ -19,15 +20,18 @@ import (
 
 type StoreSession struct {
 	NativeAuthResult
-	Status           string     `json:"status"`
-	StoreFront       string     `json:"store_front"`
-	Currency         string     `json:"currency"`
-	Pod              string     `json:"pod"`
-	GUIDMasked       string     `json:"guid_masked"`
-	UpdatedAt        *time.Time `json:"updated_at"`
-	LastErrorCode    string     `json:"last_error_code"`
-	LastErrorMessage string     `json:"last_error_message"`
-	AuthAttempts     int        `json:"auth_attempts"`
+	Status            string     `json:"status"`
+	StoreFront        string     `json:"store_front"`
+	Currency          string     `json:"currency"`
+	Pod               string     `json:"pod"`
+	GUIDMasked        string     `json:"guid_masked"`
+	UpdatedAt         *time.Time `json:"updated_at"`
+	LastErrorCode     string     `json:"last_error_code"`
+	LastErrorMessage  string     `json:"last_error_message"`
+	AuthAttempts      int        `json:"auth_attempts"`
+	BalanceDisplay    string     `json:"balance_display,omitempty"`
+	BalanceKnown      bool       `json:"balance_known"`
+	BalanceObservedAt *time.Time `json:"balance_observed_at,omitempty"`
 }
 
 type StoreChallenge struct {
@@ -48,6 +52,7 @@ type storeChallenge struct {
 	client                   *applenative.StoreClient
 	expires                  time.Time
 	savedCredentialsRevision int64
+	requireAutoLoginEnabled  bool
 	expectedCiphertext       string
 	deviceSource             *authDeviceSource
 	verification             *storeVerification
@@ -224,7 +229,7 @@ func (s *Service) checkStoreCredentials(ctx context.Context, ch *storeChallenge)
 	if err != nil {
 		return err
 	}
-	if !config.Enabled || !ch.account.Enabled || config.Revision != ch.savedCredentialsRevision {
+	if (ch.requireAutoLoginEnabled && !config.Enabled) || !ch.account.Enabled || config.Revision != ch.savedCredentialsRevision {
 		return ErrChallengeExpired
 	}
 	return nil
@@ -405,29 +410,18 @@ func (s *Service) startStoreSession(ctx context.Context, accountID, adminID int6
 			return ErrAccountUnavailable
 		}
 		var savedRevision int64
+		requireAutoLoginEnabled := isAutomaticCredentialContext(ctx, adminID)
 		if options.UseSavedCredentials && len(password) == 0 {
-			repo, ok := s.repo.(storeCredentialsRepository)
-			if !ok {
-				return ErrStoreCredentialsRequired
-			}
-			config, err := repo.GetAccountAutoLoginConfig(ctx, accountID)
-			if err != nil {
-				if errors.Is(err, store.ErrNotFound) {
+			loaded, revision, loadErr := s.loadInteractiveSavedPassword(ctx, accountID, adminID)
+			if loadErr != nil {
+				if errors.Is(loadErr, ErrSavedPasswordUnavailable) {
 					return ErrStoreCredentialsRequired
 				}
-				return err
+				return loadErr
 			}
-			if !config.Enabled || !account.Enabled || config.Revision < 1 {
-				return ErrStoreCredentialsRequired
-			}
-			credentials, err := s.cipher.DecryptAccountAutoLoginV2(account.ID, accountAppleLoginID(account), config.CredentialsCiphertext)
-			if err != nil || credentials.Password == "" {
-				return ErrStoreCredentialsRequired
-			}
-			password = []byte(credentials.Password)
-			credentials.Password, credentials.CodeURL, credentials.FallbackCodeURL = "", "", ""
+			password = loaded
 			defer clear(password)
-			savedRevision = config.Revision
+			savedRevision = revision
 		}
 		if len(password) == 0 || len(password) > 1024 {
 			return ErrStoreCredentialsRequired
@@ -459,7 +453,7 @@ func (s *Service) startStoreSession(ctx context.Context, accountID, adminID int6
 			_ = client.RestoreFrameworkStateJSON(prior.FrameworkState)
 		}
 		guid := s.storeLoginGUID(ctx, account)
-		binding := &storeChallenge{account: account, savedCredentialsRevision: savedRevision}
+		binding := &storeChallenge{account: account, savedCredentialsRevision: savedRevision, requireAutoLoginEnabled: requireAutoLoginEnabled}
 		if checkErr := s.checkStoreCredentials(ctx, binding); checkErr != nil {
 			return checkErr
 		}
@@ -487,7 +481,8 @@ func (s *Service) startStoreSession(ctx context.Context, accountID, adminID int6
 			}
 			ch := &storeChallenge{id: challengeID, account: account, adminID: adminID, guid: guid,
 				client: client, expires: challengeExpires, savedCredentialsRevision: savedRevision,
-				expectedCiphertext: expected, authAttempts: identity.Attempts}
+				requireAutoLoginEnabled: requireAutoLoginEnabled,
+				expectedCiphertext:      expected, authAttempts: identity.Attempts}
 			box, err := s.cipher.EncryptNativeChallengePassword(ch.binding(), password)
 			if err != nil {
 				return err
@@ -524,8 +519,11 @@ func (s *Service) startStoreSession(ctx context.Context, accountID, adminID int6
 		if err != nil {
 			return err
 		}
-		session, err = s.saveStoreIdentity(ctx, account, identity, savedRevision)
-		return err
+		return s.withAccountLock(ctx, accountID, func() error {
+			var saveErr error
+			session, saveErr = s.saveStoreIdentity(ctx, account, identity, savedRevision)
+			return saveErr
+		})
 	}()
 	return session, pending, err
 }
@@ -545,15 +543,16 @@ func (s *Service) VerifyStoreSessionWithMethod(ctx context.Context, accountID, a
 
 func (s *Service) verifyStoreSessionWithMethod(ctx context.Context, accountID, adminID int64, id string, code []byte, methodOverride *string, phoneOverride *int, preReservedOpt ...bool) (StoreSession, error) {
 	preReserved := len(preReservedOpt) > 0 && preReservedOpt[0]
-	if err := s.enterLifecycle(ctx); err != nil {
+	ctx, releaseLifecycle, err := s.enterLifecycleContext(ctx)
+	if err != nil {
 		return StoreSession{}, err
 	}
-	defer s.lifecycle.RUnlock()
+	defer releaseLifecycle()
 	var result StoreSession
 	if !applenative.StoreCodeValid(code) {
 		return result, applenative.ErrVerificationCode
 	}
-	err := func() error {
+	err = func() error {
 		ch, err := s.borrowStoreChallenge(accountID, adminID, id)
 		if err != nil {
 			return err
@@ -768,6 +767,20 @@ func storeSessionDTO(row store.AppleStoreSession) StoreSession {
 	if len(row.GUID) == 12 {
 		dto.GUIDMasked = row.GUID[:2] + "********" + row.GUID[10:]
 	}
+	if row.Status == "authenticated" && strings.TrimSpace(row.FrameworkState) != "" {
+		var fw applenative.StoreFrameworkState
+		if json.Unmarshal([]byte(row.FrameworkState), &fw) == nil {
+			display := strings.Trim(fw.BalanceDisplay, " ")
+			if fw.BalanceKnown && display != "" && len(display) <= 64 && !strings.ContainsFunc(display, unicode.IsControl) {
+				dto.BalanceDisplay = display
+				dto.BalanceKnown = true
+				if !fw.BalanceObservedAt.IsZero() {
+					observedAt := fw.BalanceObservedAt.UTC()
+					dto.BalanceObservedAt = &observedAt
+				}
+			}
+		}
+	}
 	return dto
 }
 
@@ -777,8 +790,23 @@ func (s *Service) saveStoreIdentity(ctx context.Context, account domain.Account,
 		return StoreSession{AuthAttempts: identity.Attempts}, err
 	}
 	var frameworkState string
-	if identity.FrameworkState != nil {
-		raw, err := json.Marshal(identity.FrameworkState)
+	fw := identity.FrameworkState
+	if fw == nil && identity.BalanceKnown && strings.TrimSpace(identity.BalanceDisplay) != "" {
+		fw = &applenative.StoreFrameworkState{
+			GUID:              identity.GUID,
+			BalanceDisplay:    strings.TrimSpace(identity.BalanceDisplay),
+			BalanceKnown:      true,
+			BalanceObservedAt: identity.BalanceObservedAt.UTC(),
+		}
+	} else if fw != nil && !fw.BalanceKnown && identity.BalanceKnown && strings.TrimSpace(identity.BalanceDisplay) != "" {
+		fwCopy := *fw
+		fwCopy.BalanceDisplay = strings.TrimSpace(identity.BalanceDisplay)
+		fwCopy.BalanceKnown = true
+		fwCopy.BalanceObservedAt = identity.BalanceObservedAt.UTC()
+		fw = &fwCopy
+	}
+	if fw != nil {
+		raw, err := json.Marshal(fw)
 		if err != nil {
 			return StoreSession{AuthAttempts: identity.Attempts}, err
 		}

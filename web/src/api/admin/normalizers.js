@@ -85,7 +85,15 @@ export function normalizeAccountRole(value) {
 
 const ACCOUNT_SCHEMA = {
   id: F.raw(undefined),
-  healthBucket: F.isoDate(null),
+  healthBucket: F.lower(""),
+  riskState: F.lower("", "risk_state", "riskState"),
+  riskReasonCode: F.trim("", "risk_reason_code", "riskReasonCode"),
+  riskReasonDetail: F.trim("", "risk_reason_detail", "riskReasonDetail"),
+  accountLocked: (src, out) => {
+    const raw = firstDefined(src, "account_locked", "accountLocked", "AccountLocked");
+    if (typeof raw === "boolean") return raw;
+    return out.riskState === "frozen_locked" || out.healthBucket === "locked";
+  },
   credentialExpiresAt: F.isoDate(null),
   autoLoginEnabled: (src) => {
     const top = firstDefined(src, "auto_login_enabled", "autoLoginEnabled", "AutoLoginEnabled", "automatic_login_enabled", "automaticLoginEnabled");
@@ -117,6 +125,14 @@ const ACCOUNT_SCHEMA = {
   familyOrganizerAccountId: F.fn((v) => Number(v) || 0),
   familyOrganizerEmail: F.trim(""),
   familyMembersCount: F.fn((v) => Number(v) || 0),
+  nativeSessionStatus: F.lower(""),
+  nativeAuthenticated: (src) => {
+    const raw = firstDefined(src, "native_authenticated", "nativeAuthenticated");
+    if (typeof raw === "boolean") return raw;
+    const status = String(firstDefined(src, "native_session_status", "nativeSessionStatus") || "").trim().toLowerCase();
+    return status ? status === "authenticated" : undefined;
+  },
+  hasSavedPassword: F.bool(false),
   mailboxType: F.nonEmpty("icloud", "mailbox_type", "account_type", "provider"),
   receiveMode: F.fn((v, _src, out) => v || (String(out.mailboxType).trim().toLowerCase() === "custom" ? "imap" : "apple_native")),
   receiverId: F.posIntOrNull(),
@@ -261,6 +277,14 @@ const AUTO_CREATION_SCHEMA = {
   lastCreatedAt: F.isoDate(null),
   lastAliasAddress: F.str(""),
   lastError: F.str(""),
+  hourlyLimit: F.posIntOrNull("hourly_limit"),
+  dailyLimit: F.posIntOrNull("daily_limit"),
+  accountHourlyLimit: F.posIntOrNull("account_hourly_limit"),
+  webHourlyLimit: F.posIntOrNull("web_hourly_limit"),
+  minIntervalSeconds: F.posIntOrNull("min_interval_seconds"),
+  policyTier: F.trim("", "policy_tier"),
+  policyReason: F.trim("", "policy_reason"),
+  policyRecoverAt: F.isoDate(null, "policy_recover_at"),
 };
 
 export function normalizeAutoCreation(raw = {}) {

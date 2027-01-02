@@ -2,6 +2,7 @@ package applefamily
 
 import (
 	"context"
+	"crypto/subtle"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -320,6 +321,11 @@ func (s *Service) finishNativeLogin(ctx context.Context, ch *nativeChallenge) (N
 		}
 		return NativeAuthResult{}, err
 	}
+	web2FAVerified := ch.state != nil && ch.state.Web2FAVerified()
+	if web2FAVerified {
+		ch.state.PET = ""
+		delete(ch.state.Tokens, applenative.TokenPET)
+	}
 	prepareNativeLoginTokens(ch.state, nil)
 	appSession := ch.state.AppTokenSession()
 	defer appSession.Clear()
@@ -354,19 +360,45 @@ func (s *Service) finishNativeLogin(ctx context.Context, ch *nativeChallenge) (N
 	if err := checkpointRoot(false); err != nil {
 		return NativeAuthResult{}, err
 	}
-	err := ch.client.FetchRequiredTokens(ctx, ch.state)
-	if errors.Is(err, applenative.ErrAppTokenMissing) && ch.passwordBox != "" {
+	ran2SVTrust := false
+	ranReloginAfter2FA := false
+	trustWebSessionIfNeeded := func() (NativeAuthResult, bool, error) {
+		if ch.webSessionTrusted || ch.state == nil || !ch.state.HasWebVerificationSession() {
+			return NativeAuthResult{}, false, nil
+		}
+		ch.webSessionTrusted = true
+		ran2SVTrust = true
+		if trustErr := ch.client.TrustWebAuthSession(ctx, ch.state); trustErr != nil {
+			if ctx.Err() != nil {
+				return NativeAuthResult{}, true, ctx.Err()
+			}
+			logGSAAuthFailure(ctx, "apple_native_2sv_trust", ch.account.ID, trustErr)
+			if errors.Is(trustErr, applenative.ErrRateLimited) || errors.Is(trustErr, applenative.ErrAccountLocked) || errors.Is(trustErr, applenative.ErrSignInRestricted) || errors.Is(trustErr, applenative.ErrRiskBlocked) {
+				res, retErr := abortWithRisk(trustErr)
+				return res, true, retErr
+			}
+		}
+		return NativeAuthResult{}, false, nil
+	}
+	var err error
+	forcePost2FARelogin := false
+	if web2FAVerified {
+		if ch.passwordBox == "" || s.cipher == nil {
+			return abortWithRisk(applenative.ErrAppTokenMissing)
+		}
+		// Trust the web verification session BEFORE any token fetch or relogin can wipe state.idms.
+		if res, abort, trustErr := trustWebSessionIfNeeded(); abort {
+			return res, trustErr
+		}
+		forcePost2FARelogin = true
+	} else {
+		err = ch.client.FetchRequiredTokens(ctx, ch.state)
+	}
+	if (forcePost2FARelogin || errors.Is(err, applenative.ErrAppTokenMissing)) && ch.passwordBox != "" && s.cipher != nil {
 		box := ch.passwordBox
-		if !ch.webSessionTrusted && ch.state.HasWebVerificationSession() {
-			ch.webSessionTrusted = true
-			if trustErr := ch.client.TrustWebAuthSession(ctx, ch.state); trustErr != nil {
-				if ctx.Err() != nil {
-					return NativeAuthResult{}, ctx.Err()
-				}
-				logGSAAuthFailure(ctx, "apple_native_2sv_trust", ch.account.ID, trustErr)
-				if errors.Is(trustErr, applenative.ErrRateLimited) || errors.Is(trustErr, applenative.ErrAccountLocked) || errors.Is(trustErr, applenative.ErrSignInRestricted) || errors.Is(trustErr, applenative.ErrRiskBlocked) {
-					return abortWithRisk(trustErr)
-				}
+		if !web2FAVerified {
+			if res, abort, trustErr := trustWebSessionIfNeeded(); abort {
+				return res, trustErr
 			}
 		}
 		var decryptErr error
@@ -375,6 +407,7 @@ func (s *Service) finishNativeLogin(ctx context.Context, ch *nativeChallenge) (N
 			return NativeAuthResult{}, decryptErr
 		}
 		loginAfter2FA := func() (*applenative.GSALogin, error) {
+			ranReloginAfter2FA = true
 			return ch.client.LoginAfter2FAWithState(ctx, ch.state, accountAppleLoginID(ch.account), plainPassword)
 		}
 		state, loginErr := loginAfter2FA()
@@ -416,7 +449,7 @@ func (s *Service) finishNativeLogin(ctx context.Context, ch *nativeChallenge) (N
 		}
 		if loginErr != nil {
 			logPost2FAReloginFailure(ctx, ch.account.ID, post2FAFailureSummary(loginErr))
-			if !post2FAReloginFatal(loginErr) && canFallbackToDirectPET(ch.state) {
+			if !web2FAVerified && !post2FAReloginFatal(loginErr) && canFallbackToDirectPET(ch.state) {
 				err = nil
 			} else {
 				return abortWithRisk(loginErr)
@@ -430,7 +463,7 @@ func (s *Service) finishNativeLogin(ctx context.Context, ch *nativeChallenge) (N
 			au := state.Continuation
 			state.Clear()
 			logPost2FAReloginFailure(ctx, ch.account.ID, summary)
-			if adsidMatches && canFallbackToDirectPET(ch.state) {
+			if !web2FAVerified && adsidMatches && canFallbackToDirectPET(ch.state) {
 				err = nil
 			} else {
 				return NativeAuthResult{}, &applenative.GSAAuthError{
@@ -442,6 +475,10 @@ func (s *Service) finishNativeLogin(ctx context.Context, ch *nativeChallenge) (N
 				}
 			}
 		} else {
+			if web2FAVerified {
+				delete(ch.state.Tokens, applenative.TokenPET)
+				ch.state.PET = ""
+			}
 			prepareNativeLoginTokens(state, ch.state.Tokens)
 			ch.state.Clear()
 			ch.state = state
@@ -457,7 +494,7 @@ func (s *Service) finishNativeLogin(ctx context.Context, ch *nativeChallenge) (N
 				}
 			}
 		}
-	} else if errors.Is(err, applenative.ErrAppTokenMissing) && canFallbackToDirectPET(ch.state) {
+	} else if !web2FAVerified && errors.Is(err, applenative.ErrAppTokenMissing) && canFallbackToDirectPET(ch.state) {
 		err = nil
 	}
 	if err != nil {
@@ -476,6 +513,17 @@ func (s *Service) finishNativeLogin(ctx context.Context, ch *nativeChallenge) (N
 	state := ch.state
 	account := ch.account
 	appleID := accountAppleLoginID(account)
+	if web2FAVerified || ran2SVTrust || ranReloginAfter2FA {
+		slog.InfoContext(ctx, "apple_native_post_2fa_tokens_ready",
+			"account_id", account.ID,
+			"web_2fa_verified", web2FAVerified,
+			"ran_2sv_trust", ran2SVTrust,
+			"ran_relogin_after_2fa", ranReloginAfter2FA,
+			"pet_len", len(state.PasswordEquivalentToken()),
+			"hb_len", len(state.HeartbeatToken()),
+			"has_icloud_token", state.Tokens[applenative.TokenICloud] != "",
+			"has_family_token", state.Tokens[applenative.TokenFamily] != "")
+	}
 	delegate, err := s.loginNativeDelegates(ctx, account, state, ch.transport, headers, ch.client)
 	var bootstrappedMailbox string
 	var mailboxBootstrapWarning string
@@ -697,7 +745,9 @@ func (s *Service) finishNativeLogin(ctx context.Context, ch *nativeChallenge) (N
 		}
 	}
 	s.fuseAutoLoginAfterNativeAuth(ctx, account, inferredRegion, fusionPassword, ch.onboarding)
-	_, _ = s.promotePendingDeviceOnboardAutoLogin(ctx, account.ID)
+	if !ch.onboarding {
+		_, _ = s.promotePendingDeviceOnboardAutoLogin(ctx, account.ID)
+	}
 	status, err := s.GetAccountNativeStatus(ctx, account.ID)
 	if err != nil {
 		return NativeAuthResult{}, err
@@ -706,7 +756,28 @@ func (s *Service) finishNativeLogin(ctx context.Context, ch *nativeChallenge) (N
 	result.Status, result.Session = "authenticated", &status
 	result.ChallengeID, result.ExpiresAt = "", nil
 	result.MailboxBootstrapWarning = mailboxBootstrapWarning
+	result.VerifiedAutoLoginConfigRevision = s.verifiedEnabledAutoLoginConfigRevision(ctx, account, fusionPassword)
 	return result, nil
+}
+
+func (s *Service) verifiedEnabledAutoLoginConfigRevision(ctx context.Context, account domain.Account, verifiedPassword []byte) int64 {
+	if s == nil || s.cipher == nil || len(verifiedPassword) == 0 || !account.Enabled {
+		return 0
+	}
+	repo, ok := s.repo.(storeCredentialsRepository)
+	if !ok {
+		return 0
+	}
+	cfg, err := repo.GetAccountAutoLoginConfig(ctx, account.ID)
+	if err != nil || !cfg.Enabled || cfg.Revision < 1 || strings.TrimSpace(cfg.CredentialsCiphertext) == "" {
+		return 0
+	}
+	saved, valid := s.decryptSavedPasswordForAccount(account, cfg.CredentialsCiphertext)
+	defer clear(saved)
+	if !valid || len(saved) == 0 || subtle.ConstantTimeCompare(verifiedPassword, saved) != 1 {
+		return 0
+	}
+	return cfg.Revision
 }
 
 func (s *Service) fuseAutoLoginAfterNativeAuth(ctx context.Context, account domain.Account, inferredRegion string, rawPassword []byte, onboarding bool) {

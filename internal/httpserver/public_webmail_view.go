@@ -88,7 +88,9 @@ func (s *Server) publicInboxViewPage(c *gin.Context) {
 	allowRemoteImages := parseTruthyParam(values.Get("remote_images"))
 	syncWarning := ""
 	if !publicSilentRateLimited(c) && s.tryAcquireHTMLInboxSync(alias.ID) {
-		syncWarning = localizePublicSyncWarning(s.triggerOnDemandInboxSync(c.Request.Context(), alias, 6*time.Second), lang)
+		syncWarning = localizePublicSyncWarning(s.triggerOnDemandInboxSync(c.Request.Context(), alias, 6*time.Second, false), lang)
+	} else {
+		syncWarning = localizePublicSyncWarning(s.storageFullSyncWarning(c.Request.Context(), alias.AccountID, false), lang)
 	}
 	// The page may have waited while the administrator rotated or disabled it.
 	alias, ok := s.authenticatePublicInboxToken(c)
@@ -111,26 +113,21 @@ func (s *Server) publicInboxViewPage(c *gin.Context) {
 func (s *Server) tryAcquireHTMLInboxSync(aliasID int64) bool {
 	key := strconv.FormatInt(aliasID, 10) + "|inbox_html"
 	now := s.now()
-	s.aliasDemandRateMu.Lock()
-	defer s.aliasDemandRateMu.Unlock()
-	if s.aliasScopedDemandRate == nil {
-		s.aliasScopedDemandRate = make(map[string]aliasDemandRateState)
+	sh := &s.aliasDemandShards[uint64(aliasID)&63]
+	sh.mu.Lock()
+	defer sh.mu.Unlock()
+	if sh.aliasScopedDemandRate == nil {
+		sh.aliasScopedDemandRate = make(map[string]aliasDemandRateState)
 	}
-	state := s.aliasScopedDemandRate[key]
-	if now.Before(state.nextAt) {
+	sh.cleanupMailboxPickupRatesLocked(now)
+	state, exists := sh.aliasScopedDemandRate[key]
+	if state.inFlight || state.waiting || now.Before(state.nextAt) {
 		return false
 	}
-	if len(s.aliasScopedDemandRate) >= 1024 {
-		for cached, value := range s.aliasScopedDemandRate {
-			if !now.Before(value.nextAt) {
-				delete(s.aliasScopedDemandRate, cached)
-			}
-		}
-		if len(s.aliasScopedDemandRate) >= 4096 {
-			return false
-		}
+	if !exists && len(sh.aliasScopedDemandRate)+len(sh.aliasDemandRate) >= pickupShardCapacity {
+		return false
 	}
-	s.aliasScopedDemandRate[key] = aliasDemandRateState{nextAt: now.Add(3 * time.Second)}
+	sh.aliasScopedDemandRate[key] = aliasDemandRateState{nextAt: now.Add(3 * time.Second)}
 	return true
 }
 
@@ -323,7 +320,15 @@ func renderPublicInboxHTMLForLang(
 	buf.WriteString(`</button></div></header>`)
 
 	if syncWarning != "" {
-		buf.WriteString(`<section id="sync-banner" class="wm-live-strip lg-alert-surface" data-tone="warn" role="status"><div class="wm-live-strip__title">`)
+		tone, role := "warn", "status"
+		if strings.Contains(syncWarning, "ICLOUD_STORAGE_FULL") {
+			tone, role = "err", "alert"
+		}
+		buf.WriteString(`<section id="sync-banner" class="wm-live-strip lg-alert-surface" data-tone="`)
+		buf.WriteString(tone)
+		buf.WriteString(`" role="`)
+		buf.WriteString(role)
+		buf.WriteString(`"><div class="wm-live-strip__title">`)
 		buf.WriteString(html.EscapeString(syncWarning))
 		buf.WriteString(`</div></section>`)
 	} else {
